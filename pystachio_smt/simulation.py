@@ -211,6 +211,8 @@ def simulate_spherical_surface(params):
         params.psf_name = '3d_psf.npy'
     psf = np.load(params.psf_name)
     psf = psf * params.I_single / np.sum(psf)
+    if params.astigmatism:
+        psf = add_astigmatism(psf)
 
     if params.frame_size[0] % 2 == 0:
         print('Warning: for these simulations, need an odd frame size. Adding 1 pixel to x axis')
