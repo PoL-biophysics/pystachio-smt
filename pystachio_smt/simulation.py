@@ -27,6 +27,7 @@ from functools import reduce
 import matplotlib.animation as animation
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.ndimage import affine_transform
 import sys
 import tifffile
 
