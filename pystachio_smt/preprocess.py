@@ -1321,6 +1321,8 @@ class AnalysisPipeline:
         self.overwrite = getattr(params, 'overwrite', True)
         self.use_otsu = getattr(params, 'use_otsu', 'False')
         self.cell_fitting = getattr(params, 'cell_fitting', False)
+        self.delta_length = float(getattr(params, 'delta_length', getattr(params, 'delta_length_px', 0.0)))
+        self.delta_width = float(getattr(params, 'delta_width', getattr(params, 'delta_width_px', 0.0)))
         self.area_filter = int(getattr(params, 'area_filter', 100))
         self.eccentricity_filter = float(getattr(params, 'eccentricity_filter', 0.0))
         self.inv_bf = getattr(params, 'inv_bf', False)
@@ -1680,6 +1682,11 @@ class AnalysisPipeline:
         res = optimize.least_squares(residuals_capsule, p0, args=(x_data, y_data), bounds=(lower_bounds, upper_bounds))
         R_fit, L_fit, xc_fit, yc_fit, theta_fit = res.x
         fit_error = np.sqrt(np.mean(res.fun**2))
+
+        use_fitted_mask = (str(self.cell_fitting).lower() in ['true', '1', 't', 'y'] or self.cell_fitting is True)
+        if use_fitted_mask and (self.delta_length != 0.0 or self.delta_width != 0.0):
+            R_fit = max(0.5, R_fit + self.delta_width / 2.0)
+            L_fit = max(0.0, L_fit + self.delta_length - self.delta_width)
         
         scale_factor = 1e9 if self.pxsize < 1e-4 else 1000
         cell_length = (2 * R_fit + L_fit) * self.pxsize * scale_factor
@@ -2617,6 +2624,8 @@ if __name__ == "__main__":
     parser.add_argument("--cell_fitting", type=str, default="False", help="Fit capsule shapes to cell masks (True/False)")
     parser.add_argument("--overwrite", type=str, default="True", help="Overwrite output directory if it exists (True/False)")
     parser.add_argument("--dilations", type=int, default=1, help="Mask dilation iterations")
+    parser.add_argument("--delta_length", type=float, default=0.0, help="Net capsule length adjustment in px when cell_fitting is True")
+    parser.add_argument("--delta_width", type=float, default=0.0, help="Capsule width adjustment in px when cell_fitting is True")
     parser.add_argument("--cell_fit_err", type=float, default=0.0, help="Maximum cell fit error in nm")
 
     parsed_args = parser.parse_args()
