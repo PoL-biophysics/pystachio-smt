@@ -4,6 +4,7 @@ import os
 import glob
 import re
 import time
+import shutil
 import subprocess
 import traceback
 import numpy as np
@@ -24,7 +25,8 @@ from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QGroupBox, QFormLayout,
     QLabel, QPushButton, QFileDialog, QLineEdit, QCheckBox, QComboBox,
     QSpinBox, QDoubleSpinBox, QTabWidget, QScrollArea, QProgressDialog,
-    QMessageBox, QTextEdit, QDialog, QTableWidget, QTableWidgetItem, QHeaderView
+    QMessageBox, QTextEdit, QDialog, QTableWidget, QTableWidgetItem, QHeaderView,
+    QRadioButton, QButtonGroup, QListWidget, QListWidgetItem
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QCoreApplication, QTimer
 from PyQt6.QtGui import QColor, QFont
@@ -140,6 +142,262 @@ class ConfigSelectionDialog(QDialog):
     def get_selected_filepath(self):
         return self.combo.currentData()
 
+class ClearResultsDialog(QDialog):
+    TRACKING_DIR_PREFIXES = ("tracking", "tracks", "trajectories", "postprocess")
+    TRACKING_FILE_KEYWORDS = (
+        "track", "traj", "spot", "locali", "msd", "diffusion",
+        "stoich", "step_size", "intensity_trace", "copy_number", "dwell", "bleach"
+    )
+
+    def __init__(self, default_dir: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Clear Preprocess / Tracking Results")
+        self.setMinimumWidth(640)
+        self.setMinimumHeight(440)
+        self.deleted_paths = []
+
+        layout = QVBoxLayout(self)
+
+        # 1. Target root folder selector (defaults to config directory)
+        dir_group = QGroupBox("Scan Root Folder (Scans In and Below Selected Folder)")
+        dir_layout = QHBoxLayout(dir_group)
+        self.txt_scan_dir = QLineEdit(default_dir or os.getcwd())
+        self.txt_scan_dir.editingFinished.connect(self.refresh_scan_list)
+        btn_browse_dir = QPushButton("Browse...")
+        btn_browse_dir.clicked.connect(self.browse_scan_dir)
+        dir_layout.addWidget(self.txt_scan_dir)
+        dir_layout.addWidget(btn_browse_dir)
+        layout.addWidget(dir_group)
+
+        # 2. Clear mode choice
+        mode_group = QGroupBox("Clear Option")
+        mode_layout = QVBoxLayout(mode_group)
+        self.radio_preprocess = QRadioButton(
+            "Clear Preprocess — Delete 'results' and '*_results' folders completely"
+        )
+        self.radio_tracking = QRadioButton(
+            "Clear Tracking — Delete only tracking outputs inside 'results' and '*_results' folders"
+        )
+        self.radio_preprocess.setChecked(True)
+
+        self.mode_btn_group = QButtonGroup(self)
+        self.mode_btn_group.addButton(self.radio_preprocess)
+        self.mode_btn_group.addButton(self.radio_tracking)
+        self.radio_preprocess.toggled.connect(self.refresh_scan_list)
+
+        mode_layout.addWidget(self.radio_preprocess)
+        mode_layout.addWidget(self.radio_tracking)
+        layout.addWidget(mode_group)
+
+        # 3. Matched results folders preview
+        self.lbl_summary = QLabel("Scanning...")
+        self.lbl_summary.setStyleSheet("font-weight: bold;")
+        layout.addWidget(self.lbl_summary)
+
+        self.list_targets = QListWidget()
+        layout.addWidget(self.list_targets)
+
+        # Selection & Action buttons
+        btn_row = QHBoxLayout()
+        btn_select_all = QPushButton("Select All")
+        btn_select_all.clicked.connect(lambda: self.set_all_checked(True))
+        btn_select_none = QPushButton("Select None")
+        btn_select_none.clicked.connect(lambda: self.set_all_checked(False))
+        btn_rescan = QPushButton("Rescan")
+        btn_rescan.clicked.connect(self.refresh_scan_list)
+
+        self.btn_clear = QPushButton("Delete Selected...")
+        self.btn_clear.setStyleSheet(
+            "font-weight: bold; background-color: #dc3545; color: white; padding: 6px 12px;"
+        )
+        self.btn_clear.clicked.connect(self.confirm_and_delete)
+
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.reject)
+
+        btn_row.addWidget(btn_select_all)
+        btn_row.addWidget(btn_select_none)
+        btn_row.addWidget(btn_rescan)
+        btn_row.addStretch()
+        btn_row.addWidget(self.btn_clear)
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+
+        self.refresh_scan_list()
+
+    def browse_scan_dir(self):
+        start_dir = self.txt_scan_dir.text().strip()
+        if not start_dir or not os.path.isdir(start_dir):
+            start_dir = os.getcwd()
+        chosen = QFileDialog.getExistingDirectory(self, "Select Folder to Scan", start_dir)
+        if chosen:
+            self.txt_scan_dir.setText(chosen)
+            self.refresh_scan_list()
+
+    @staticmethod
+    def find_results_folders(base_dir: str) -> list:
+        """Finds all 'results' or '*_results' directories in and below base_dir."""
+        if not base_dir or not os.path.isdir(base_dir):
+            return []
+
+        base_abs = os.path.abspath(base_dir)
+        base_name = os.path.basename(base_abs)
+        if base_name == "results" or base_name.endswith("_results"):
+            return [base_abs]
+
+        matches = []
+        for root, dirs, _files in os.walk(base_abs, topdown=True):
+            matched_here = []
+            remaining_dirs = []
+            for d in sorted(dirs):
+                if d == "results" or d.endswith("_results"):
+                    matched_here.append(os.path.join(root, d))
+                else:
+                    remaining_dirs.append(d)
+            matches.extend(matched_here)
+            # Prune matched results folders so nested subfolders inside them are not duplicated
+            dirs[:] = remaining_dirs
+        return matches
+
+    @classmethod
+    def find_tracking_items_in_folder(cls, results_dir: str) -> list:
+        """Finds tracking files and subfolders inside a single results / *_results folder."""
+        if not os.path.isdir(results_dir):
+            return []
+
+        dir_name_lower = os.path.basename(results_dir).lower()
+        if "tracking" in dir_name_lower and dir_name_lower.endswith("_results"):
+            return [results_dir]
+
+        targets = []
+        for root, dirs, files in os.walk(results_dir, topdown=True):
+            kept_dirs = []
+            for d in sorted(dirs):
+                if d.lower().startswith(cls.TRACKING_DIR_PREFIXES):
+                    targets.append(os.path.join(root, d))
+                else:
+                    kept_dirs.append(d)
+            dirs[:] = kept_dirs
+
+            for f in sorted(files):
+                f_lower = f.lower()
+                if any(kw in f_lower for kw in cls.TRACKING_FILE_KEYWORDS):
+                    targets.append(os.path.join(root, f))
+        return targets
+
+    def refresh_scan_list(self):
+        self.list_targets.clear()
+        base_dir = self.txt_scan_dir.text().strip()
+        if not base_dir or not os.path.isdir(base_dir):
+            self.lbl_summary.setText("Selected folder does not exist.")
+            self.btn_clear.setEnabled(False)
+            return
+
+        results_folders = self.find_results_folders(base_dir)
+        is_preprocess_mode = self.radio_preprocess.isChecked()
+
+        if is_preprocess_mode:
+            for folder in results_folders:
+                rel = os.path.relpath(folder, base_dir)
+                display = f"{os.path.basename(folder)}   [{rel}]" if rel != "." else folder
+                item = QListWidgetItem(display)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked)
+                item.setData(Qt.ItemDataRole.UserRole, [folder])
+                self.list_targets.addItem(item)
+
+            count = self.list_targets.count()
+            self.lbl_summary.setText(
+                f"Found {count} 'results' / '*_results' folder(s) to delete:"
+            )
+            self.btn_clear.setEnabled(count > 0)
+        else:
+            folders_with_tracking = 0
+            total_tracking_items = 0
+            for folder in results_folders:
+                tracking_items = self.find_tracking_items_in_folder(folder)
+                if not tracking_items:
+                    continue
+                folders_with_tracking += 1
+                total_tracking_items += len(tracking_items)
+                rel = os.path.relpath(folder, base_dir)
+                display = f"{rel}   ({len(tracking_items)} tracking item(s))"
+                item = QListWidgetItem(display)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked)
+                item.setData(Qt.ItemDataRole.UserRole, tracking_items)
+                self.list_targets.addItem(item)
+
+            self.lbl_summary.setText(
+                f"Found {total_tracking_items} tracking item(s) across {folders_with_tracking} results folder(s):"
+            )
+            self.btn_clear.setEnabled(total_tracking_items > 0)
+
+    def set_all_checked(self, checked: bool):
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for i in range(self.list_targets.count()):
+            self.list_targets.item(i).setCheckState(state)
+
+    def confirm_and_delete(self):
+        selected_paths = []
+        selected_labels = []
+        for i in range(self.list_targets.count()):
+            item = self.list_targets.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                selected_labels.append(item.text())
+                selected_paths.extend(item.data(Qt.ItemDataRole.UserRole) or [])
+
+        if not selected_paths:
+            QMessageBox.information(self, "Nothing Selected", "Please check at least one folder to clear.")
+            return
+
+        mode_label = "Clear Preprocess" if self.radio_preprocess.isChecked() else "Clear Tracking"
+        preview_lines = "\n".join(f" • {lbl}" for lbl in selected_labels[:12])
+        if len(selected_labels) > 12:
+            preview_lines += f"\n • ... and {len(selected_labels) - 12} more"
+
+        reply = QMessageBox.warning(
+            self,
+            f"Confirm {mode_label}",
+            f"Are you sure you want to permanently delete the selected {mode_label.lower()} data?\n\n"
+            f"Action: {mode_label}\n"
+            f"Target Count: {len(selected_paths)} path(s)\n\n"
+            f"{preview_lines}\n\n"
+            "This action cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel
+        )
+
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        errors = []
+        for target_path in selected_paths:
+            try:
+                if os.path.isdir(target_path):
+                    shutil.rmtree(target_path)
+                    self.deleted_paths.append(target_path)
+                elif os.path.exists(target_path):
+                    os.remove(target_path)
+                    self.deleted_paths.append(target_path)
+            except Exception as e:
+                errors.append(f"{target_path}: {e}")
+
+        self.refresh_scan_list()
+
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Completed with Errors",
+                f"Deleted {len(self.deleted_paths)} item(s), but encountered errors:\n\n" + "\n".join(errors)
+            )
+        else:
+            QMessageBox.information(
+                self,
+                f"{mode_label} Complete",
+                f"Successfully deleted {len(self.deleted_paths)} item(s)."
+            )
+            self.accept()
 
 class MplCanvas(FigureCanvasQTAgg):
     def __init__(self, parent=None, width=6, height=5, dpi=100):
@@ -206,6 +464,8 @@ class PreprocessParams:
         self.model_params = kwargs.get('model_params', 0.5)
         self.threshold_param = kwargs.get('threshold_param', 0.5)
         self.dilations = kwargs.get('dilations', 1)
+        self.delta_length = kwargs.get('delta_length', 0.0)
+        self.delta_width = kwargs.get('delta_width', 0.0)
         self.inv_bf = kwargs.get('inv_bf', False)
         self.use_otsu = kwargs.get('use_otsu', 'False')
         self.mask_prefix = kwargs.get('mask_prefix', 'mask')
@@ -414,6 +674,38 @@ class PreprocessWorkerThread(QThread):
 class PreprocessingTab(QWidget):
     _selected_config_by_root = {}
     _scan_dialog_active = False
+    
+    def open_clear_results_dialog(self):
+        """Opens a dialog to scan for and delete preprocess or tracking results folders."""
+        cfg_text = self.txt_config_file.text().strip()
+        if cfg_text:
+            if os.path.isdir(cfg_text):
+                default_dir = os.path.abspath(cfg_text)
+            else:
+                default_dir = os.path.dirname(os.path.abspath(cfg_text))
+        elif self.config_dir and os.path.exists(self.config_dir):
+            default_dir = os.path.abspath(self.config_dir)
+        else:
+            default_dir = os.path.abspath(self.root_dir or os.getcwd())
+
+        dialog = ClearResultsDialog(default_dir=default_dir, parent=self)
+        dialog.exec()
+
+        if dialog.deleted_paths:
+            for p in dialog.deleted_paths:
+                self.log(f"Deleted results path: '{p}'")
+            current_save_dir = self.txt_save_dir.text().strip()
+            if current_save_dir and os.path.exists(current_save_dir):
+                self.load_and_render_results(current_save_dir)
+    
+    def update_cell_fitting_controls(self, enabled: bool):
+        """Enables length/width alteration spinboxes only when cell fitting is True."""
+        for widget in (self.spin_delta_length, self.spin_delta_width):
+            widget.setEnabled(enabled)
+            if hasattr(self, "mask_layout"):
+                lbl = self.mask_layout.labelForField(widget)
+                if lbl is not None:
+                    lbl.setEnabled(enabled)
 
     def __init__(self, parent=None, root_dir="."):
         super().__init__(parent)
@@ -483,9 +775,14 @@ class PreprocessingTab(QWidget):
         btn_save_config = QPushButton("Save Parameters to Config File...")
         btn_save_config.setStyleSheet("font-weight: bold; background-color: #007bff; color: white; padding: 6px;")
         btn_save_config.clicked.connect(self.save_config_file_dialog)
+
+        btn_clear_results = QPushButton("Clear Preprocess / Tracking...")
+        btn_clear_results.setStyleSheet("font-weight: bold; background-color: #dc3545; color: white; padding: 6px;")
+        btn_clear_results.clicked.connect(self.open_clear_results_dialog)
         
         config_layout.addRow("Dataset Config:", lay_config)
         config_layout.addRow(btn_save_config)
+        config_layout.addRow(btn_clear_results)
         config_group.setLayout(config_layout)
         sidebar_layout.addWidget(config_group)
 
@@ -620,7 +917,7 @@ class PreprocessingTab(QWidget):
 
         # 5. Masking & Model Configuration
         mask_group = QGroupBox("Segmentation & AI Models")
-        mask_layout = QFormLayout()
+        self.mask_layout = QFormLayout()
 
         self.combo_mask_type = NoScrollComboBox()
         self.combo_mask_type.addItems(["AI", "BF", "FL_AI", "THRESHOLD", "WHOLE", "MANUAL", "file"])
@@ -654,6 +951,20 @@ class PreprocessingTab(QWidget):
         self.spin_dilations.setRange(-20, 20)
         self.spin_dilations.setValue(1)
 
+        self.spin_delta_length = NoScrollDoubleSpinBox()
+        self.spin_delta_length.setRange(-50.0, 50.0)
+        self.spin_delta_length.setDecimals(2)
+        self.spin_delta_length.setSingleStep(0.1)
+        self.spin_delta_length.setSuffix(" px")
+        self.spin_delta_length.setValue(0.0)
+
+        self.spin_delta_width = NoScrollDoubleSpinBox()
+        self.spin_delta_width.setRange(-50.0, 50.0)
+        self.spin_delta_width.setDecimals(2)
+        self.spin_delta_width.setSingleStep(0.1)
+        self.spin_delta_width.setSuffix(" px")
+        self.spin_delta_width.setValue(0.0)
+
         self.chk_inv_bf = QCheckBox("Invert Brightfield Contrast")
         self.combo_use_otsu = NoScrollComboBox()
         self.combo_use_otsu.addItems(["False", "True", "Multi"])
@@ -673,19 +984,21 @@ class PreprocessingTab(QWidget):
         btn_run_seg.setStyleSheet("font-weight: bold; background-color: #28a745; color: white; padding: 6px;")
         btn_run_seg.clicked.connect(lambda: self.run_task("segmentation"))
 
-        mask_layout.addRow("Masking Type:", self.combo_mask_type)
-        mask_layout.addRow("Model Architecture:", self.combo_model_type)
-        mask_layout.addRow("Model Weights / Path:", lay_model)
-        mask_layout.addRow("UNet Param File:", lay_seg_param)
-        mask_layout.addRow("Threshold / Param:", self.spin_model_param)
-        mask_layout.addRow("Dilations:", self.spin_dilations)
-        mask_layout.addRow(self.chk_inv_bf)
-        mask_layout.addRow("Otsu Mode:", self.combo_use_otsu)
-        mask_layout.addRow("Single Reg Target:", self.combo_single_reg_target)
-        mask_layout.addRow(btn_register_single)
-        mask_layout.addRow(btn_edit_mask)
-        mask_layout.addRow(btn_run_seg)
-        mask_group.setLayout(mask_layout)
+        self.mask_layout.addRow("Masking Type:", self.combo_mask_type)
+        self.mask_layout.addRow("Model Architecture:", self.combo_model_type)
+        self.mask_layout.addRow("Model Weights / Path:", lay_model)
+        self.mask_layout.addRow("UNet Param File:", lay_seg_param)
+        self.mask_layout.addRow("Threshold / Param:", self.spin_model_param)
+        self.mask_layout.addRow("Dilations:", self.spin_dilations)
+        self.mask_layout.addRow("Delta Length (Fit):", self.spin_delta_length)
+        self.mask_layout.addRow("Delta Width (Fit):", self.spin_delta_width)
+        self.mask_layout.addRow(self.chk_inv_bf)
+        self.mask_layout.addRow("Otsu Mode:", self.combo_use_otsu)
+        self.mask_layout.addRow("Single Reg Target:", self.combo_single_reg_target)
+        self.mask_layout.addRow(btn_register_single)
+        self.mask_layout.addRow(btn_edit_mask)
+        self.mask_layout.addRow(btn_run_seg)
+        mask_group.setLayout(self.mask_layout)
         sidebar_layout.addWidget(mask_group)
 
         # 6. Cell Shape Fitting & Filtering
@@ -694,6 +1007,8 @@ class PreprocessingTab(QWidget):
 
         self.chk_cell_fitting = QCheckBox("Fit Mathematical Capsule Shapes")
         self.chk_cell_fitting.setChecked(True)
+        self.chk_cell_fitting.toggled.connect(self.update_cell_fitting_controls)
+        self.update_cell_fitting_controls(self.chk_cell_fitting.isChecked())
 
         self.spin_area_filter = NoScrollSpinBox()
         self.spin_area_filter.setRange(0, 100000)
@@ -812,7 +1127,7 @@ class PreprocessingTab(QWidget):
         self.txt_status_log.setMaximumHeight(180)
         sidebar_layout.addWidget(self.txt_status_log)
 
-        for lay in (config_layout, bead_layout, files_layout, acq_layout, mask_layout, fit_layout, batch_pipeline_layout):
+        for lay in (config_layout, bead_layout, files_layout, acq_layout, self.mask_layout, fit_layout, batch_pipeline_layout):
             lay.setHorizontalSpacing(6)
             lay.setVerticalSpacing(4)
             lay.setContentsMargins(6, 6, 6, 6)
@@ -1042,6 +1357,12 @@ class PreprocessingTab(QWidget):
                 elif key == 'dilations':
                     m = re.search(r"[-+]?\d+", val)
                     if m: self.spin_dilations.setValue(int(m.group()))
+                elif key in ['delta_length', 'delta_length_px']:
+                    m = re.search(r"[-+]?\d*\.\d+|[-+]?\d+", val)
+                    if m: self.spin_delta_length.setValue(float(m.group()))
+                elif key in ['delta_width', 'delta_width_px']:
+                    m = re.search(r"[-+]?\d*\.\d+|[-+]?\d+", val)
+                    if m: self.spin_delta_width.setValue(float(m.group()))
                 elif key == 'inv_bf':
                     self.chk_inv_bf.setChecked(to_bool(val))
                 elif key == 'use_otsu':
@@ -1093,8 +1414,10 @@ class PreprocessingTab(QWidget):
             'manual_registration': 'True' if self.combo_bead_mode.currentData() == 'manual' else 'False',
             'manual_pairs': str(self.spin_num_pairs.value()),
             'model': self.txt_model_path.text().strip(),
-            'model_type': self.combo_model_type.currentText(),
             'model_params': str(self.spin_model_param.value()),
+            'dilations': str(self.spin_dilations.value()),
+            'delta_length': str(self.spin_delta_length.value()),
+            'delta_width': str(self.spin_delta_width.value()),
             'mask_type': self.combo_mask_type.currentText(),
             'use_otsu': self.combo_use_otsu.currentText(),
             'inv_bf': 'True' if self.chk_inv_bf.isChecked() else 'False',
@@ -1371,6 +1694,10 @@ class PreprocessingTab(QWidget):
         self.log(f"Reading UNet parameter file: '{filepath}'")
         try:
             thresh_found = None
+            dilations_found = None
+            delta_length_found = None
+            delta_width_found = None
+
             with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
                 for line in f:
                     line = line.split('#')[0].split('//')[0].strip()
@@ -1379,24 +1706,37 @@ class PreprocessingTab(QWidget):
                     parts = re.split(r'[:=\t]+', line, maxsplit=1)
                     if len(parts) >= 2:
                         key, val = parts[0].strip().lower().replace(' ', '_'), parts[1].strip()
+                        m = re.search(r"[-+]?\d*\.\d+|[-+]?\d+", val)
+                        if not m:
+                            continue
                         if key in ['threshold', 'threshold_param', 'model_params', 'param', 'thresh']:
-                            m = re.search(r"[-+]?\d*\.\d+|\d+", val)
-                            if m:
-                                thresh_found = float(m.group())
-                                break
+                            thresh_found = float(m.group())
+                        elif key == 'dilations':
+                            dilations_found = int(float(m.group()))
+                        elif key in ['delta_length', 'delta_length_px']:
+                            delta_length_found = float(m.group())
+                        elif key in ['delta_width', 'delta_width_px']:
+                            delta_width_found = float(m.group())
                     else:
                         m = re.search(r"^[-+]?\d*\.\d+|\d+$", line)
-                        if m:
+                        if m and thresh_found is None:
                             val_float = float(m.group())
                             if 0.0 <= val_float <= 1.0:
                                 thresh_found = val_float
-                                break
 
             if thresh_found is not None:
                 self.spin_model_param.setValue(thresh_found)
-                self.log(f"Updated threshold value to {thresh_found} from '{filepath}'")
-            else:
-                self.log(f"Could not find threshold float value in '{filepath}'")
+            if dilations_found is not None:
+                self.spin_dilations.setValue(dilations_found)
+            if delta_length_found is not None:
+                self.spin_delta_length.setValue(delta_length_found)
+            if delta_width_found is not None:
+                self.spin_delta_width.setValue(delta_width_found)
+
+            self.log(
+                f"Loaded UNet params from '{filepath}' -> threshold={thresh_found}, "
+                f"dilations={dilations_found}, delta_length={delta_length_found}, delta_width={delta_width_found}"
+            )
         except Exception as e:
             self.log(f"Failed to parse UNet parameter file '{filepath}': {e}")
 
@@ -1591,6 +1931,8 @@ class PreprocessingTab(QWidget):
             model=self.txt_model_path.text().strip(),
             model_params=self.spin_model_param.value(),
             dilations=self.spin_dilations.value(),
+            delta_length=self.spin_delta_length.value() if self.chk_cell_fitting.isChecked() else 0.0,
+            delta_width=self.spin_delta_width.value() if self.chk_cell_fitting.isChecked() else 0.0,
             inv_bf=self.chk_inv_bf.isChecked(),
             use_otsu=self.combo_use_otsu.currentText(),
             cell_fitting=self.chk_cell_fitting.isChecked(),
