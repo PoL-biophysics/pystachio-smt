@@ -237,12 +237,15 @@ class ImageProcessor:
             
         try:
             tform = ski_transform.AffineTransform(matrix=tmats)
-            
-            # tmats maps R -> L when ref_ch == "L"
-            if ref_ch == "L":
-                # L -> R warp needs R (dst) -> L (src) mapping => tform
-                # R -> L warp needs L (dst) -> R (src) mapping => tform.inverse
-                transform_to_apply = tform if (src_ch == "L" and dst_ch == "R") else tform.inverse
+
+            # StackReg convention: tmats maps ref_ch -> other_ch.
+            # ski_transform.warp requires dst -> src:
+            #   - warping ref -> other needs (other -> ref) == tform.inverse
+            #   - warping other -> ref needs (ref -> other) == tform
+            if src_ch == ref_ch:
+                transform_to_apply = tform.inverse
+            elif dst_ch == ref_ch:
+                transform_to_apply = tform
             else:
                 transform_to_apply = tform.inverse if (src_ch == "L" and dst_ch == "R") else tform
 
@@ -582,7 +585,7 @@ class BeadRegistrar:
 
     def save_manual_overlay_and_metrics(self, ch1_norm, ch2_norm, matrix, save_dir, method_label="Manual Registration"):
         tform = ski_transform.AffineTransform(matrix=matrix)
-        warped_ch2 = ski_transform.warp(ch2_norm, tform.inverse)
+        warped_ch2 = ski_transform.warp(ch2_norm, tform)
 
         ncc_before = self.calculate_ncc(ch1_norm, ch2_norm)
         ncc_after = self.calculate_ncc(ch1_norm, warped_ch2)
@@ -748,12 +751,13 @@ class BeadRegistrar:
         np.save(f"{save_dir}/transformation_matrix.npy", tmats)
         return tmats
 
-    def _interactive_drag_registration(self, img, save_dir: str):
+    def _interactive_drag_registration(self, img, save_dir: str, channel: str = "L"):
         h, w = img.shape[:2]
         if w >= h and w > 1:
             half_w = w // 2
-            ch1 = img[:, :half_w].astype(float)
-            ch2 = img[:, half_w:].astype(float)
+            L = img[:, :half_w].astype(float)
+            R = img[:, half_w:].astype(float)
+            ch1, ch2 = (L, R) if str(channel).upper() == "L" else (R, L)
         else:
             ch1, ch2 = img.astype(float), img.astype(float)
 
@@ -858,7 +862,7 @@ class BeadRegistrar:
         t_back = ski_transform.AffineTransform(translation=np.array(center) + np.array([dx, dy]))
         final_tform = t_center + t_rot + t_back
 
-        matrix = final_tform.params.astype(np.float64)
+        matrix = final_tform.inverse.params.astype(np.float64)
 
         os.makedirs(save_dir, exist_ok=True)
         out_npy = os.path.join(save_dir, "transformation_matrix.npy")
@@ -870,7 +874,7 @@ class BeadRegistrar:
         self.save_manual_overlay_and_metrics(ch1_norm, ch2_norm, matrix, save_dir, method_label="Interactive Drag Registration")
         return matrix
 
-    def interactive_manual_registration(self, image_path: str, save_dir: str, num_pairs: int = 10):
+    def interactive_manual_registration(self, image_path: str, save_dir: str, num_pairs: int = 10, channel: str = "L"):
         target_path = image_path
         if os.path.isdir(image_path) or not os.path.exists(image_path):
             search_pattern = f"{image_path}_*" if not os.path.exists(image_path) else os.path.join(image_path, "*")
@@ -889,16 +893,17 @@ class BeadRegistrar:
         if img.ndim == 3: img = np.mean(img, axis=0) 
 
         if int(num_pairs) <= 0:
-            return self._interactive_drag_registration(img, save_dir)
+            return self._interactive_drag_registration(img, save_dir, channel=channel)
             
         fig, ax = plt.subplots(figsize=(12, 6))
         h, w = img.shape[:2]
         if w >= h and w > 1:
             half_w = w // 2
-            ch1, ch2 = img[:, :half_w].astype(float), img[:, half_w:].astype(float)
-            ch1_norm = (ch1 - ch1.min()) / (ch1.max() - ch1.min() + 1e-8)
-            ch2_norm = (ch2 - ch2.min()) / (ch2.max() - ch2.min() + 1e-8)
-            img_display = np.hstack((ch1_norm, ch2_norm))
+            L, R = img[:, :half_w].astype(float), img[:, half_w:].astype(float)
+            L_norm = (L - L.min()) / (L.max() - L.min() + 1e-8)
+            R_norm = (R - R.min()) / (R.max() - R.min() + 1e-8)
+            ch1_norm, ch2_norm = (L_norm, R_norm) if str(channel).upper() == "L" else (R_norm, L_norm)
+            img_display = np.hstack((L_norm, R_norm))
         else:
             half_w = w
             ch1_norm = (img.astype(float) - img.min()) / (img.max() - img.min() + 1e-8)
@@ -952,14 +957,15 @@ class BeadRegistrar:
         if len(pts) % 2 != 0: pts = pts[:-1]
         if len(pts) < 6: raise ValueError("Affine transform requires at least 3 pairs (6 points).")
 
-        pts_ch1, pts_ch2 = [], []
+        pts_L, pts_R = [], []
         for i in range(0, len(pts), 2):
             p1, p2 = list(pts[i]), list(pts[i+1])
             if p1[0] > p2[0]: p1, p2 = p2, p1
             if p2[0] >= half_w: p2[0] -= half_w
-            pts_ch1.append(p1); pts_ch2.append(p2)
+            pts_L.append(p1); pts_R.append(p2)
 
-        tform = ski_transform.estimate_transform('affine', src=np.array(pts_ch2), dst=np.array(pts_ch1))
+        pts_ref, pts_mov = (pts_L, pts_R) if str(channel).upper() == "L" else (pts_R, pts_L)
+        tform = ski_transform.estimate_transform('affine', src=np.array(pts_ref), dst=np.array(pts_mov))
         matrix = tform.params.astype(np.float64)
 
         os.makedirs(save_dir, exist_ok=True)
@@ -1504,11 +1510,17 @@ class AnalysisPipeline:
         return mask
 
     def get_transformation_matrix(self):
-        tmat_candidates = [
-            getattr(self, 'tmats_path', None),
+        raw_tmat_path = getattr(self, 'tmats_path', None)
+        tmat_candidates = []
+        if raw_tmat_path:
+            tmat_candidates.append(raw_tmat_path)
+            if not os.path.isabs(raw_tmat_path) and getattr(self, 'config_dir', ''):
+                tmat_candidates.append(os.path.join(self.config_dir, raw_tmat_path))
+
+        tmat_candidates.extend([
             os.path.join(self.config_dir, "transformation_matrix.npy") if getattr(self, 'config_dir', '') else None,
             os.path.join(self.save_dir, "transformation_matrix.npy"),
-        ]
+        ])
 
         # Also walk up to 4 parent directories from the video path (e.g. field -> Sample -> Date -> ConfigDir)
         if self.video_path:
@@ -1532,16 +1544,23 @@ class AnalysisPipeline:
             if norm_cand in seen:
                 continue
             seen.add(norm_cand)
-            if os.path.exists(norm_cand):
+            if os.path.isfile(norm_cand):
                 try:
-                    tmats = np.load(norm_cand)
+                    if norm_cand.lower().endswith(".mat"):
+                        mat_data = sio.loadmat(norm_cand)
+                        if "T_matrix" in mat_data:
+                            tmats = np.asarray(mat_data["T_matrix"], dtype=np.float64).T
+                        else:
+                            continue
+                    else:
+                        tmats = np.load(norm_cand)
                     if isinstance(tmats, np.ndarray) and tmats.shape == (3, 3):
-                        print(f"[AnalysisPipeline] Loaded shared transformation matrix from '{norm_cand}'.", flush=True)
+                        print(f"[AnalysisPipeline] Loaded transformation matrix from '{norm_cand}'.", flush=True)
                         return np.ascontiguousarray(tmats, dtype=np.float64)
                 except Exception as e:
                     print(f"[AnalysisPipeline] Error reading '{norm_cand}': {e}", flush=True)
 
-        print("[AnalysisPipeline] WARNING: No valid 3x3 transformation_matrix.npy found.", flush=True)
+        print("[AnalysisPipeline] WARNING: No valid 3x3 transformation matrix found.", flush=True)
         return None
 
     def process_brightfield(self, raw_shape, sr, tmats):
@@ -1570,9 +1589,9 @@ class AnalysisPipeline:
                             R_reg[R_reg == 0] = mean_r
                             bf_overlay_full = (L_bf_full + R_reg) / 2.0
                         else:
-                            # tmats from sr.register(R, L) is the backward map (R -> L); warping L -> R requires tform.inverse
+                            # tmats from sr.register(R, L) is already the backward map (R -> L) for ski_transform.warp
                             mean_l = float(np.mean(L_bf_full))
-                            L_reg = ski_transform.warp(L_bf_full, tform.inverse, mode="constant", cval=mean_l, preserve_range=True)
+                            L_reg = ski_transform.warp(L_bf_full, tform, mode="constant", cval=mean_l, preserve_range=True)
                             L_reg[L_reg == 0] = mean_l
                             bf_overlay_full = (R_bf_full + L_reg) / 2.0
                         print("[DEBUG BF] Applied scikit-image AffineTransform successfully.", flush=True)
@@ -1793,13 +1812,8 @@ class AnalysisPipeline:
                 pts_src = np.column_stack((all_cc_valid.ravel(), all_rr_valid.ravel()))
                 
                 # Correct point coordinate transformation logic:
-                # tform maps R -> L coordinates.
-                # To transform L -> R points, use tform.inverse.
-                # To transform R -> L points, use tform.
-                if self.channel == "L":
-                    pts_target = tform.inverse(pts_src) if ch_label == "R" else pts_src
-                else:
-                    pts_target = tform(pts_src) if ch_label == "L" else pts_src
+                # tform maps self.channel (ref) -> other_channel (mov) coordinates.
+                pts_target = tform(pts_src) if ch_label != self.channel else pts_src
 
                 rr_chan = np.clip(np.round(pts_target[:, 1]).astype(int), 0, raw_img.shape[0] - 1).reshape(all_rr_valid.shape)
                 cc_chan = np.clip(np.round(pts_target[:, 0]).astype(int), 0, raw_img.shape[1] - 1).reshape(all_cc_valid.shape)
@@ -2038,21 +2052,33 @@ class AnalysisPipeline:
         if overwrite_enabled and os.path.exists(self.save_dir):
             FileHandler.delete_folders(os.path.join(self.save_dir, "cell_*"))
 
-        if self.bead_path:
+        # 1. Check if an explicit transformation matrix file was provided first
+        explicit_tmat = getattr(self, 'tmats_path', '')
+        has_explicit_file = bool(
+            explicit_tmat and (
+                os.path.isfile(explicit_tmat) or
+                (not os.path.isabs(explicit_tmat) and getattr(self, 'config_dir', '') and os.path.isfile(os.path.join(self.config_dir, explicit_tmat)))
+            )
+        )
+
+        tmats = self.get_transformation_matrix() if has_explicit_file else None
+
+        # 2. Fall back to bead_path or directory search if no explicit matrix file was loaded
+        if tmats is None and self.bead_path:
             bead_dir = self.bead_path if os.path.isdir(self.bead_path) else os.path.dirname(os.path.abspath(self.bead_path or "."))
             target_tmat_path = os.path.join(bead_dir, "transformation_matrix.npy")
             if not os.path.exists(target_tmat_path):
                 registrar = BeadRegistrar()
                 if str(self.manual_registration).lower() in ['true', '1', 't', 'y']:
-                    registrar.interactive_manual_registration(self.bead_path, bead_dir, int(self.manual_pairs))
+                    registrar.interactive_manual_registration(self.bead_path, bead_dir, int(self.manual_pairs), channel=self.channel)
                 else:
                     registrar.calculate_transformation(self.bead_path, bead_dir, self.channel)
             self.tmats_path = target_tmat_path
+            tmats = self.get_transformation_matrix()
 
-        # 1. Always check existing matrix in config_dir / tmats_path / save_dir FIRST
-        tmats = self.get_transformation_matrix()
+        if tmats is None:
+            tmats = self.get_transformation_matrix()
 
-        # 2. Only calculate from bead_path if no matrix exists, and save it to the config directory
         if tmats is None and self.bead_path:
             if self.tmats_path and os.path.dirname(os.path.abspath(self.tmats_path)):
                 tmat_save_dir = os.path.dirname(os.path.abspath(self.tmats_path))
@@ -2064,7 +2090,7 @@ class AnalysisPipeline:
             os.makedirs(tmat_save_dir, exist_ok=True)
             registrar = BeadRegistrar()
             if str(self.manual_registration).lower() in ['true', '1', 't', 'y']:
-                registrar.interactive_manual_registration(self.bead_path, tmat_save_dir, int(self.manual_pairs))
+                registrar.interactive_manual_registration(self.bead_path, tmat_save_dir, int(self.manual_pairs), channel=self.channel)
             else:
                 registrar.calculate_transformation(self.bead_path, tmat_save_dir, self.channel)
 

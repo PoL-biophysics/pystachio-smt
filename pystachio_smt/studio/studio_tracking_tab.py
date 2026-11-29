@@ -103,7 +103,7 @@ def _validate_stack(array: np.ndarray, axes: str | None = None) -> np.ndarray:
             raise ValueError(f"Expected grayscale image axes YX; TIFF has {axes!r}.")
         array = array[np.newaxis, :, :]
     elif array.ndim == 3:
-        if axes and axes not in ("TYX", "QYX", "IYX", "ZYX"):
+        if axes and axes not in ("TYX", "QYX", "IYX", "ZYX", "CYX"):
             raise ValueError(
                 f"Unsupported grayscale movie axes {axes!r}; expected "
                 "(frames, y, x) data. TIFFs tagged ZYX are accepted "

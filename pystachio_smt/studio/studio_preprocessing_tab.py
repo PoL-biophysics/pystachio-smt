@@ -173,7 +173,7 @@ class ClearResultsDialog(QDialog):
         mode_group = QGroupBox("Clear Option")
         mode_layout = QVBoxLayout(mode_group)
         self.radio_preprocess = QRadioButton(
-            "Clear Preprocess — Delete 'results' and '*_results' folders completely"
+            "Clear Preprocess — Delete 'results' folders completely (keeps '*_results' folders)"
         )
         self.radio_tracking = QRadioButton(
             "Clear Tracking — Delete only tracking outputs inside 'results' and '*_results' folders"
@@ -235,14 +235,19 @@ class ClearResultsDialog(QDialog):
             self.refresh_scan_list()
 
     @staticmethod
-    def find_results_folders(base_dir: str) -> list:
-        """Finds all 'results' or '*_results' directories in and below base_dir."""
+    def find_results_folders(base_dir: str, include_suffixed: bool = True) -> list:
+        """Finds 'results' (and optionally '*_results') directories in and below base_dir."""
         if not base_dir or not os.path.isdir(base_dir):
             return []
 
+        def is_target_dir(name: str) -> bool:
+            if name == "results":
+                return True
+            return include_suffixed and name.endswith("_results")
+
         base_abs = os.path.abspath(base_dir)
         base_name = os.path.basename(base_abs)
-        if base_name == "results" or base_name.endswith("_results"):
+        if is_target_dir(base_name):
             return [base_abs]
 
         matches = []
@@ -250,7 +255,7 @@ class ClearResultsDialog(QDialog):
             matched_here = []
             remaining_dirs = []
             for d in sorted(dirs):
-                if d == "results" or d.endswith("_results"):
+                if is_target_dir(d):
                     matched_here.append(os.path.join(root, d))
                 else:
                     remaining_dirs.append(d)
@@ -293,8 +298,10 @@ class ClearResultsDialog(QDialog):
             self.btn_clear.setEnabled(False)
             return
 
-        results_folders = self.find_results_folders(base_dir)
         is_preprocess_mode = self.radio_preprocess.isChecked()
+        results_folders = self.find_results_folders(
+            base_dir, include_suffixed=not is_preprocess_mode
+        )
 
         if is_preprocess_mode:
             for folder in results_folders:
@@ -308,7 +315,7 @@ class ClearResultsDialog(QDialog):
 
             count = self.list_targets.count()
             self.lbl_summary.setText(
-                f"Found {count} 'results' / '*_results' folder(s) to delete:"
+                f"Found {count} 'results' folder(s) to delete:"
             )
             self.btn_clear.setEnabled(count > 0)
         else:
@@ -522,25 +529,47 @@ class PreprocessWorkerThread(QThread):
                 pipeline.run()
 
             elif self.task_type == "bead":
-                self.progress_signal.emit("Running Auto Bead Alignment Registration...")
-                registrar = BeadRegistrar()
+                tmat_file = getattr(self.params, 'tmats_path', '').strip()
+                if not self.params.bead_path and tmat_file and os.path.isfile(tmat_file):
+                    self.progress_signal.emit(f"Applying existing transformation matrix: {os.path.basename(tmat_file)}...")
+                    if tmat_file.lower().endswith(".mat"):
+                        mat_data = sio.loadmat(tmat_file)
+                        if "T_matrix" not in mat_data:
+                            raise ValueError(f"'T_matrix' key not found in '{tmat_file}'.")
+                        tmat = np.asarray(mat_data["T_matrix"], dtype=np.float64).T
+                    else:
+                        tmat = np.load(tmat_file)
 
-                if self.params.bead_path and os.path.isdir(self.params.bead_path):
-                    bead_dir = self.params.bead_path
-                elif self.params.bead_path and os.path.exists(os.path.dirname(os.path.abspath(self.params.bead_path))):
-                    bead_dir = os.path.dirname(os.path.abspath(self.params.bead_path))
-                elif getattr(self.params, 'config_dir', None) and os.path.exists(self.params.config_dir):
-                    bead_dir = self.params.config_dir
+                    if not isinstance(tmat, np.ndarray) or tmat.shape != (3, 3):
+                        raise ValueError(f"Invalid transformation matrix shape {getattr(tmat, 'shape', None)}; expected (3, 3).")
+
+                    tmat = np.ascontiguousarray(tmat, dtype=np.float64)
+                    np.save(os.path.join(self.params.save_dir, "transformation_matrix.npy"), tmat)
+                    if getattr(self.params, 'config_dir', None) and os.path.isdir(self.params.config_dir):
+                        cfg_tmat = os.path.join(self.params.config_dir, "transformation_matrix.npy")
+                        if os.path.abspath(tmat_file) != os.path.abspath(cfg_tmat):
+                            np.save(cfg_tmat, tmat)
+                    print(f"[WORKER THREAD] Applied existing matrix '{tmat_file}' -> '{self.params.save_dir}'.", flush=True)
                 else:
-                    bead_dir = os.path.dirname(os.path.abspath(self.params.bead_path or "."))
+                    self.progress_signal.emit("Running Auto Bead Alignment Registration...")
+                    registrar = BeadRegistrar()
 
-                tmat = registrar.calculate_transformation(
-                    self.params.bead_path, bead_dir, self.params.use_channel
-                )
-                if tmat is None:
-                    raise RuntimeError("Bead registration failed to produce a matrix.")
+                    if self.params.bead_path and os.path.isdir(self.params.bead_path):
+                        bead_dir = self.params.bead_path
+                    elif self.params.bead_path and os.path.exists(os.path.dirname(os.path.abspath(self.params.bead_path))):
+                        bead_dir = os.path.dirname(os.path.abspath(self.params.bead_path))
+                    elif getattr(self.params, 'config_dir', None) and os.path.exists(self.params.config_dir):
+                        bead_dir = self.params.config_dir
+                    else:
+                        bead_dir = os.path.dirname(os.path.abspath(self.params.bead_path or "."))
 
-                sync_registration_files(bead_dir, self.params.save_dir, getattr(self.params, 'config_dir', None))
+                    tmat = registrar.calculate_transformation(
+                        self.params.bead_path, bead_dir, self.params.use_channel
+                    )
+                    if tmat is None:
+                        raise RuntimeError("Bead registration failed to produce a matrix.")
+
+                    sync_registration_files(bead_dir, self.params.save_dir, getattr(self.params, 'config_dir', None))
 
             elif self.task_type == "video":
                 self.progress_signal.emit("Extracting video channels and creating frame averages...")
@@ -597,20 +626,29 @@ class PreprocessWorkerThread(QThread):
                 print("[DEBUG GUI WORKER] Executing Brightfield Task...", flush=True)
 
                 if getattr(self.params, 'overwrite_tmat', True):
-                    import shutil
-                    if self.params.bead_path:
-                        src_dir = self.params.bead_path if os.path.isdir(self.params.bead_path) else os.path.dirname(os.path.abspath(self.params.bead_path))
-                    else:
-                        src_dir = os.path.dirname(os.path.abspath(self.params.video_path or self.params.bf_path or "."))
-
-                    src_mat = os.path.join(src_dir, "transformation_matrix.npy")
                     dst_mat = os.path.join(self.params.save_dir, "transformation_matrix.npy")
+                    explicit_tmat = getattr(self.params, 'tmats_path', '').strip()
 
-                    if os.path.exists(src_mat) and os.path.abspath(src_mat) != os.path.abspath(dst_mat):
-                        shutil.copy2(src_mat, dst_mat)
-                        print(f"[DEBUG GUI WORKER] Successfully copied master matrix from '{src_mat}' -> '{dst_mat}'", flush=True)
-                    elif not os.path.exists(src_mat):
-                        print(f"[DEBUG GUI WORKER] Master matrix not found at '{src_mat}'. Using existing results matrix if present.", flush=True)
+                    if explicit_tmat and os.path.isfile(explicit_tmat):
+                        if explicit_tmat.lower().endswith(".mat"):
+                            mat_data = sio.loadmat(explicit_tmat)
+                            tmat_arr = np.asarray(mat_data["T_matrix"], dtype=np.float64).T
+                            np.save(dst_mat, tmat_arr)
+                        elif os.path.abspath(explicit_tmat) != os.path.abspath(dst_mat):
+                            shutil.copy2(explicit_tmat, dst_mat)
+                        print(f"[DEBUG GUI WORKER] Applied selected matrix '{explicit_tmat}' -> '{dst_mat}'", flush=True)
+                    else:
+                        if self.params.bead_path:
+                            src_dir = self.params.bead_path if os.path.isdir(self.params.bead_path) else os.path.dirname(os.path.abspath(self.params.bead_path))
+                        else:
+                            src_dir = os.path.dirname(os.path.abspath(self.params.video_path or self.params.bf_path or "."))
+
+                        src_mat = os.path.join(src_dir, "transformation_matrix.npy")
+                        if os.path.exists(src_mat) and os.path.abspath(src_mat) != os.path.abspath(dst_mat):
+                            shutil.copy2(src_mat, dst_mat)
+                            print(f"[DEBUG GUI WORKER] Successfully copied master matrix from '{src_mat}' -> '{dst_mat}'", flush=True)
+                        elif not os.path.exists(src_mat):
+                            print(f"[DEBUG GUI WORKER] Master matrix not found at '{src_mat}'. Using existing results matrix if present.", flush=True)
 
                 pipeline = AnalysisPipeline(self.params)
                 
@@ -793,6 +831,7 @@ class PreprocessingTab(QWidget):
         self.combo_bead_mode.addItem("Auto (StackReg Affine)", userData="auto")
         self.combo_bead_mode.addItem("Manual Registration", userData="manual")
         self.combo_bead_mode.addItem("Load Existing Matrix File", userData="load_existing")
+        self.combo_bead_mode.currentIndexChanged.connect(self.on_bead_mode_changed)
 
         self.txt_bead_path = QLineEdit()
         self.txt_bead_path.setPlaceholderText("Bead folder prefix (e.g. /path/to/beads)")
@@ -801,6 +840,15 @@ class PreprocessingTab(QWidget):
         lay_beads = QHBoxLayout()
         lay_beads.addWidget(self.txt_bead_path)
         lay_beads.addWidget(btn_browse_beads)
+
+        self.txt_tmats_path = QLineEdit()
+        self.txt_tmats_path.setPlaceholderText("Select transformation_matrix.npy or .mat")
+        self.txt_tmats_path.editingFinished.connect(lambda: self.load_and_render_results(self.txt_save_dir.text()))
+        btn_browse_tmat = QPushButton("Browse...")
+        btn_browse_tmat.clicked.connect(self.browse_tmat_file)
+        lay_tmat = QHBoxLayout()
+        lay_tmat.addWidget(self.txt_tmats_path)
+        lay_tmat.addWidget(btn_browse_tmat)
 
         self.spin_num_pairs = NoScrollSpinBox()
         self.spin_num_pairs.setRange(0, 100)
@@ -812,6 +860,7 @@ class PreprocessingTab(QWidget):
 
         bead_layout.addRow("Alignment Mode:", self.combo_bead_mode)
         bead_layout.addRow("Bead Prefix:", lay_beads)
+        bead_layout.addRow("Matrix File:", lay_tmat)
         bead_layout.addRow("Pairs (num_pairs):", self.spin_num_pairs)
         bead_layout.addRow(self.btn_run_beads)
         bead_group.setLayout(bead_layout)
@@ -1133,12 +1182,13 @@ class PreprocessingTab(QWidget):
             lay.setContentsMargins(6, 6, 6, 6)
             lay.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
 
-        for sub_lay in (lay_config, lay_beads, lay_video, lay_bf, lay_roi, lay_save, lay_model, lay_seg_param, lay_p_master, lay_p_left, lay_p_right):
+        for sub_lay in (lay_config, lay_beads, lay_tmat, lay_video, lay_bf, lay_roi, lay_save, lay_model, lay_seg_param, lay_p_master, lay_p_left, lay_p_right):
             sub_lay.setSpacing(4)
 
-        for btn in (btn_browse_config, btn_browse_beads, btn_browse_video, btn_browse_bf, btn_browse_roi, btn_browse_save, btn_browse_model, btn_browse_seg_param, btn_browse_p_master, btn_browse_p_left, btn_browse_p_right):
+        for btn in (btn_browse_config, btn_browse_beads, btn_browse_tmat, btn_browse_video, btn_browse_bf, btn_browse_roi, btn_browse_save, btn_browse_model, btn_browse_seg_param, btn_browse_p_master, btn_browse_p_left, btn_browse_p_right):
             btn.setMaximumWidth(64)
 
+        self.on_bead_mode_changed()
         scroll_area.setWidget(sidebar)
 
         # Left Display Panel Tabs
@@ -1307,7 +1357,7 @@ class PreprocessingTab(QWidget):
                 elif key == 'num_frames':
                     m = re.search(r"\d+", val)
                     if m: self.spin_num_frames.setValue(int(m.group()))
-                elif key in ['frame_avg', 'avg_frames']:
+                elif key == 'frame_avg':
                     m = re.search(r"\d+", val)
                     if m: self.spin_frame_avg.setValue(int(m.group()))
                 elif key in ['video_path', 'video_prefix']:
@@ -1326,6 +1376,13 @@ class PreprocessingTab(QWidget):
                     self.txt_roi_file.setText(resolve_path(val))
                 elif key in ['bead_path', 'beads']:
                     self.txt_bead_path.setText(resolve_path(val))
+                elif key in ['tmats_path', 'tmat_path', 'transformation_matrix']:
+                    res_p = resolve_path(val)
+                    self.txt_tmats_path.setText(res_p)
+                    if os.path.isfile(res_p):
+                        idx = self.combo_bead_mode.findData("load_existing")
+                        if idx != -1:
+                            self.combo_bead_mode.setCurrentIndex(idx)
                 elif key == 'manual_registration':
                     idx = self.combo_bead_mode.findData("manual" if to_bool(val) else "auto")
                     if idx != -1:
@@ -1411,6 +1468,7 @@ class PreprocessingTab(QWidget):
             'roi_file': self.txt_roi_file.text().strip(),
             'roi_channel': self.combo_roi_channel.currentText(),
             'bead_path': self.txt_bead_path.text().strip(),
+            'tmats_path': self.txt_tmats_path.text().strip(),
             'manual_registration': 'True' if self.combo_bead_mode.currentData() == 'manual' else 'False',
             'manual_pairs': str(self.spin_num_pairs.value()),
             'model': self.txt_model_path.text().strip(),
@@ -1558,53 +1616,34 @@ class PreprocessingTab(QWidget):
         matplotlib.use('QtAgg', force=True)
         plt.ion()
 
-        save_dir = self.txt_save_dir.text()
+        save_dir = self.txt_save_dir.text().strip()
         if not save_dir:
             save_dir = os.path.join(self.root_dir, "results")
         os.makedirs(save_dir, exist_ok=True)
 
+        use_channel = self.combo_use_channel.currentText()
         target = self.combo_single_reg_target.currentText()
-        self.log(f"Starting single image drag registration for target: '{target}'")
+        self.log(f"Starting single image drag registration for target: '{target}' (Ref Channel: '{use_channel}')")
 
         img_to_register = None
 
         if "BF" in target or "Brightfield" in target:
-            bf_path = self.txt_bf_path.text()
+            bf_path = self.txt_bf_path.text().strip()
             if not bf_path or not os.path.exists(bf_path):
-                for d in [save_dir, self.config_dir, self.root_dir]:
-                    for name in ["BF.tif", "BF.png", "BF_R.png"]:
-                        p = os.path.join(d, name)
-                        if os.path.exists(p):
-                            bf_path = p
-                            break
-                    if bf_path and os.path.exists(bf_path): break
-
-            if not bf_path or not os.path.exists(bf_path):
-                QMessageBox.warning(self, "Image Not Found", "Brightfield image not found. Please select a valid Brightfield path.")
+                QMessageBox.warning(self, "Image Not Found", "Raw split-view Brightfield image not found. Please select a valid Brightfield path.")
                 return
 
             try:
-                bf_img = np.array(Image.open(bf_path))
+                bf_img = tifffile.imread(bf_path) if bf_path.lower().endswith(('.tif', '.tiff')) else np.array(Image.open(bf_path))
                 if bf_img.ndim == 3:
-                    bf_img = bf_img[..., 0]
-
-                roi_file = self.txt_roi_file.text()
-                if roi_file and os.path.exists(roi_file):
-                    try:
-                        roi = ImagejRoi.fromfile(roi_file)
-                        if hasattr(roi, 'bounds'):
-                            ymin, xmin, ymax, xmax = roi.bounds
-                            bf_img = bf_img[ymin:ymax, xmin:xmax]
-                    except Exception as e_roi:
-                        self.log(f"Warning: Could not apply ROI cropping to BF image: {e_roi}")
-
+                    bf_img = np.sum(bf_img.astype(np.float64), axis=0)
                 img_to_register = bf_img
             except Exception as e:
                 QMessageBox.critical(self, "Load Error", f"Failed to load brightfield image: {e}")
                 return
 
         else:
-            video_path = self.txt_video_path.text()
+            video_path = self.txt_video_path.text().strip()
             if not video_path or not os.path.exists(video_path):
                 QMessageBox.warning(
                     self,
@@ -1614,17 +1653,21 @@ class PreprocessingTab(QWidget):
                 return
 
             try:
-                import tifffile
-                with tifffile.TiffFile(video_path) as tf:
-                    frame0 = tf.pages[0].asarray()
-
-                if frame0.ndim == 3:
-                    frame0 = frame0[0]
-
-                img_to_register = frame0
-                self.log(f"Successfully loaded Frame 0 from video stack: '{video_path}' (Shape: {frame0.shape})")
+                avg_frames = max(1, int(self.spin_frame_avg.value()))
+                raw_frames = max(avg_frames * 2, 10) if self.chk_alex.isChecked() else avg_frames
+                L_chan, R_chan, _, _ = VideoProcessor.process_video(
+                    video_path, 0, raw_frames, "L", "",
+                    save_dir, int(self.combo_num_channels.currentText()),
+                    use_channel, self.chk_alex.isChecked(), self.combo_start_channel.currentText()
+                )
+                if L_chan is None or R_chan is None:
+                    raise ValueError("Both L and R channels are required for split-view registration.")
+                L_avg = np.mean(L_chan[:avg_frames], axis=0) if L_chan.ndim == 3 else L_chan
+                R_avg = np.mean(R_chan[:avg_frames], axis=0) if R_chan.ndim == 3 else R_chan
+                img_to_register = np.hstack((L_avg, R_avg))
+                self.log(f"Loaded averaged L|R frames from '{video_path}' (Shape: {img_to_register.shape})")
             except Exception as e:
-                QMessageBox.critical(self, "Load Error", f"Failed to read Frame 0 from video stack: {e}")
+                QMessageBox.critical(self, "Load Error", f"Failed to read video stack: {e}")
                 return
 
         if img_to_register is None:
@@ -1633,25 +1676,23 @@ class PreprocessingTab(QWidget):
 
         try:
             registrar = BeadRegistrar()
-            img_norm = (img_to_register.astype(np.float32) - img_to_register.min()) / (img_to_register.max() - img_to_register.min() + 1e-8)
-
-            if hasattr(registrar, '_interactive_drag_registration'):
-                tmat = registrar._interactive_drag_registration(img_norm, save_dir=save_dir)
-            else:
-                QMessageBox.warning(self, "Error", "BeadRegistrar._interactive_drag_registration not available.")
-                return
+            tmat = registrar._interactive_drag_registration(img_to_register, save_dir=save_dir, channel=use_channel)
 
             if tmat is not None:
-                tmat_out_path = os.path.join(save_dir, "transformation_matrix.npy")
-                np.save(tmat_out_path, tmat)
-                self.log(f"Saved single-image transformation matrix to: '{tmat_out_path}'")
+                sync_registration_files(save_dir, save_dir, self.config_dir)
+                bead_path = self.txt_bead_path.text().strip()
+                if bead_path:
+                    bead_dir = bead_path if os.path.isdir(bead_path) else os.path.dirname(os.path.abspath(bead_path))
+                    if os.path.isdir(bead_dir):
+                        sync_registration_files(save_dir, bead_dir, None)
+                self.log(f"Saved single-image transformation matrix (StackReg format) to: '{save_dir}'")
                 self.load_and_render_results(save_dir)
             else:
                 self.log("Single image drag registration cancelled or returned None.")
         except Exception as e:
             self.log(f"Error during single image drag registration: {e}\n{traceback.format_exc()}")
             QMessageBox.critical(self, "Registration Error", f"An error occurred during drag registration:\n{e}")
-
+    
     def interactive_mask_edit(self):
         import matplotlib
         import matplotlib.pyplot as plt
@@ -1887,6 +1928,28 @@ class PreprocessingTab(QWidget):
                     res_path = re.sub(r'_\d+$', '', res_path)
                 self.txt_bead_path.setText(res_path)
 
+    def on_bead_mode_changed(self):
+        is_load_existing = (self.combo_bead_mode.currentData() == "load_existing")
+        is_manual = (self.combo_bead_mode.currentData() == "manual")
+        self.txt_tmats_path.setEnabled(is_load_existing)
+        self.txt_bead_path.setEnabled(not is_load_existing)
+        self.spin_num_pairs.setEnabled(is_manual)
+
+    def browse_tmat_file(self):
+        start_dir = self.config_dir if (self.config_dir and os.path.exists(self.config_dir)) else self.root_dir
+        fname, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Transformation Matrix File",
+            start_dir,
+            "Matrix Files (*.npy *.mat);;NumPy Matrix (*.npy);;MATLAB Matrix (*.mat);;All Files (*)"
+        )
+        if fname:
+            self.txt_tmats_path.setText(fname)
+            idx = self.combo_bead_mode.findData("load_existing")
+            if idx != -1:
+                self.combo_bead_mode.setCurrentIndex(idx)
+            self.load_and_render_results(self.txt_save_dir.text())
+
     def browse_roi(self):
         fname, _ = QFileDialog.getOpenFileName(self, "Select ROI File", self.root_dir, "ImageJ ROI (*.roi)")
         if fname: self.txt_roi_file.setText(fname)
@@ -1908,11 +1971,16 @@ class PreprocessingTab(QWidget):
         roi_file = roi_file_input if roi_file_input else ""
         roi_channel = self.combo_roi_channel.currentText()
 
+        is_load_existing = (self.combo_bead_mode.currentData() == "load_existing")
+        selected_tmat = self.txt_tmats_path.text().strip() if is_load_existing else ""
+        if not selected_tmat:
+            selected_tmat = os.path.join(self.config_dir, "transformation_matrix.npy") if self.config_dir else "transformation_matrix.npy"
+
         p = PreprocessParams(
             config_dir=self.config_dir,
             video_path=self.txt_video_path.text().strip(),
             bf_path=self.txt_bf_path.text().strip(),
-            bead_path=self.txt_bead_path.text().strip(),
+            bead_path="" if is_load_existing else self.txt_bead_path.text().strip(),
             manual_registration=(self.combo_bead_mode.currentData() == "manual"),
             manual_pairs=self.spin_num_pairs.value(),
             roi_file=roi_file,
@@ -1941,9 +2009,9 @@ class PreprocessingTab(QWidget):
             cell_fit_err=self.spin_cell_fit_err.value(),
             overwrite=self.chk_overwrite.isChecked(),
             overwrite_tmat=self.chk_overwrite_tmat.isChecked(),
-            tmats_path=os.path.join(self.config_dir, "transformation_matrix.npy") if self.config_dir else "transformation_matrix.npy",
+            tmats_path=selected_tmat,
         )
-        self.log(f"Built PreprocessParams -> Target: '{target}', ROI File: '{roi_file or 'None'}', Mask: '{p.mask_type}'")
+        self.log(f"Built PreprocessParams -> Target: '{target}', ROI File: '{roi_file or 'None'}', Mask: '{p.mask_type}', Matrix: '{selected_tmat}'")
         return p
 
     def run_task(self, task_type: str):
@@ -1968,7 +2036,7 @@ class PreprocessingTab(QWidget):
                     bead_dir = os.path.dirname(os.path.abspath(params.bead_path or "."))
 
                 tmat = registrar.interactive_manual_registration(
-                    params.bead_path, bead_dir, num_pairs=params.manual_pairs
+                    params.bead_path, bead_dir, num_pairs=params.manual_pairs, channel=params.use_channel
                 )
                 if tmat is not None:
                     sync_registration_files(bead_dir, params.save_dir, self.config_dir)
@@ -2205,14 +2273,28 @@ class PreprocessingTab(QWidget):
                 except Exception as e:
                     self.log(f"Failed to read 'all_objects.csv': {e}")
 
+        tmat_candidates = []
+        selected_tmat = self.txt_tmats_path.text().strip()
+        if selected_tmat and os.path.isfile(selected_tmat):
+            tmat_candidates.append(selected_tmat)
         for d in base_search_dirs:
-            tmat_p = os.path.join(d, "transformation_matrix.npy")
-            if os.path.exists(tmat_p):
-                tmat = np.load(tmat_p)
-                m_str = "\n".join(["[" + "  ".join([f"{v:10.5f}" for v in row]) + "]" for row in tmat])
-                self.lbl_matrix_display.setText(f"Matrix ({os.path.basename(d)}/transformation_matrix.npy):\n{m_str}")
-                self.log(f"Loaded matrix from '{tmat_p}'")
-                break
+            tmat_candidates.append(os.path.join(d, "transformation_matrix.npy"))
+
+        for tmat_p in tmat_candidates:
+            if os.path.isfile(tmat_p):
+                try:
+                    if tmat_p.lower().endswith(".mat"):
+                        mat_data = sio.loadmat(tmat_p)
+                        tmat = np.asarray(mat_data["T_matrix"], dtype=np.float64).T
+                    else:
+                        tmat = np.load(tmat_p)
+                    m_str = "\n".join(["[" + "  ".join([f"{v:10.5f}" for v in row]) + "]" for row in tmat])
+                    parent_name = os.path.basename(os.path.dirname(os.path.abspath(tmat_p)))
+                    self.lbl_matrix_display.setText(f"Matrix ({parent_name}/{os.path.basename(tmat_p)}):\n{m_str}")
+                    self.log(f"Loaded matrix from '{tmat_p}'")
+                    break
+                except Exception as e:
+                    self.log(f"Failed to display matrix '{tmat_p}': {e}")
 
         for d in base_search_dirs:
             reg_csv_path = os.path.join(d, "registration.csv")
