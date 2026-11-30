@@ -1781,10 +1781,13 @@ class AnalysisPipeline:
             
         start_idx = max(0, mask_indices[0] - 5)
         end_idx = min(len(mask_line_values), mask_indices[-1] + 5 + 1)
+        cell_start_rel = mask_indices[0] - start_idx
+        cell_end_rel = mask_indices[-1] - start_idx
         
         return {
             'all_rr_valid': all_rr_valid, 'all_cc_valid': all_cc_valid,
             'start_idx': start_idx, 'end_idx': end_idx,
+            'cell_start_rel': cell_start_rel, 'cell_end_rel': cell_end_rel,
             'skeleton_mask': skeleton_mask, 'slope': slope, 'intercept': intercept
         }
 
@@ -1795,6 +1798,7 @@ class AnalysisPipeline:
         skel = self.extract_skeleton_centerlines(fitted_mask, num_lines=5, spacing=1)
         all_rr_valid, all_cc_valid = skel['all_rr_valid'], skel['all_cc_valid']
         start_idx, end_idx = skel['start_idx'], skel['end_idx']
+        cell_start_rel, cell_end_rel = skel['cell_start_rel'], skel['cell_end_rel']
 
         tmats = self.get_transformation_matrix()
 
@@ -1885,6 +1889,7 @@ class AnalysisPipeline:
             plt.fill_between(stats['x_half'], stats['mean_left'] - stats['sem_left'], stats['mean_left'] + stats['sem_left'], color=color_l, alpha=0.2)
             plt.plot(stats['x_half'], stats['mean_right'], label="Right Half (Flipped)", color=color_r)
             plt.fill_between(stats['x_half'], stats['mean_right'] - stats['sem_right'], stats['mean_right'] + stats['sem_right'], color=color_r, alpha=0.2)
+            plt.axvline(cell_start_rel, color='grey', linestyle='--', linewidth=1.2, label='Cell Boundary')
             plt.title(f"Channel {ch_label}: Left Half vs Right Half Profile")
             plt.xlabel("Pixel Distance from Edge/Center")
             plt.ylabel("Fluorescence Intensity")
@@ -1896,6 +1901,8 @@ class AnalysisPipeline:
             plt.figure(figsize=(10, 5))
             plt.plot(stats['x_full'], stats['mean_full'], label=f"Channel {ch_label}", color=color_full)
             plt.fill_between(stats['x_full'], stats['mean_full'] - stats['sem_full'], stats['mean_full'] + stats['sem_full'], color=color_full, alpha=0.2)
+            plt.axvline(cell_start_rel, color='grey', linestyle='--', linewidth=1.2, label='Cell Boundary')
+            plt.axvline(cell_end_rel, color='grey', linestyle='--', linewidth=1.2)
             plt.title(f"Channel {ch_label}: Full Length Line Profile")
             plt.xlabel("Pixel Distance along Centerline")
             plt.ylabel("Fluorescence Intensity")
@@ -1904,8 +1911,11 @@ class AnalysisPipeline:
             plt.savefig(os.path.join(save_dir, f"full_length_line_profile_{ch_label}.png"))
             plt.close()
 
+            center_idx = stats['rr_chan'].shape[0] // 2
             df = pd.DataFrame({
                 "Pixel_Index": stats['x_full'],
+                "Centerline_X": stats['cc_chan'][center_idx, start_idx:end_idx],
+                "Centerline_Y": stats['rr_chan'][center_idx, start_idx:end_idx],
                 f"Channel_{ch_label}_Line_-2": stats['cropped'][0],
                 f"Channel_{ch_label}_Line_-1": stats['cropped'][1],
                 f"Channel_{ch_label}_Line_0": stats['cropped'][2],
@@ -1937,6 +1947,8 @@ class AnalysisPipeline:
             plt.fill_between(stats_L['x_full'], stats_L['mean_full'] - stats_L['sem_full'], stats_L['mean_full'] + stats_L['sem_full'], color="green", alpha=0.2)
             plt.plot(stats_R['x_full'], stats_R['mean_full'], label="Channel R", color="red")
             plt.fill_between(stats_R['x_full'], stats_R['mean_full'] - stats_R['sem_full'], stats_R['mean_full'] + stats_R['sem_full'], color="red", alpha=0.2)
+            plt.axvline(cell_start_rel, color='grey', linestyle='--', linewidth=1.2, label='Cell Boundary')
+            plt.axvline(cell_end_rel, color='grey', linestyle='--', linewidth=1.2)
             plt.title("Full Cell Profile: Channel L vs Channel R")
             plt.xlabel("Pixel Distance along Centerline")
             plt.ylabel("Fluorescence Intensity")

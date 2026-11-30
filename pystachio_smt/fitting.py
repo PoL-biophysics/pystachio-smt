@@ -1194,3 +1194,146 @@ def fit_msd_curve(tau, msd, model_type="Linear Fit (4D·τ + 4σ²)",
         "fit_curve": fit_curve,
         "summary": f"D = {d_str} μm²/s{r2_str}",
     }
+
+# =========================================================================
+# 1D GAUSSIAN LINE-PROFILE FITTING (CELL CENTERLINE INTENSITY SCANS)
+# =========================================================================
+
+def _gaussian_1d(x, amp, mu, sigma, bg):
+    """4-parameter 1D Gaussian with free baseline."""
+    return amp * np.exp(-((x - mu) ** 2) / (2.0 * (sigma ** 2))) + bg
+
+
+def _gaussian_1d_fixed_c(x, amp, mu, sigma, c_val):
+    """3-parameter 1D Gaussian with fixed baseline C."""
+    return amp * np.exp(-((x - mu) ** 2) / (2.0 * (sigma ** 2))) + c_val
+
+
+def fit_1d_gaussian_line_profile(intensities_2d, halve_and_flip=True):
+    """
+    Fits a baseline-constrained 1D Gaussian model to parallel cell-centerline
+    intensity scans (e.g., the 5 offset lines from preprocess.py).
+
+    Parameters
+    ----------
+    intensities_2d : array-like, shape (n_lines, length)
+        Intensity profiles along parallel centerline scans.
+    halve_and_flip : bool
+        If True (default), splits each scan at its midpoint, flips the second
+        half, and stacks both halves (2 * n_lines repeats) to fit symmetric
+        polar foci. If False, fits across the full unsplit profile.
+
+    Returns
+    -------
+    dict or None
+        Dictionary containing fitted parameters ('amp', 'mu', 'sigma', 'baseline_C',
+        'r2_fit', 'r2_baseline', 'peak_indices_full', 'fit_curve', 'grand_mean',
+        'x_pixels'), or None if the profile is too short or invalid.
+    """
+    arr = np.asarray(intensities_2d, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    if arr.ndim != 2 or arr.shape[1] < 6:
+        return None
+
+    full_len = arr.shape[1]
+    mid_point = full_len // 2
+
+    if halve_and_flip:
+        first_halves = arr[:, :mid_point]
+        second_halves_flipped = arr[:, mid_point : mid_point * 2][:, ::-1]
+        repeats = np.vstack([first_halves, second_halves_flipped])
+    else:
+        repeats = arr
+
+    n_eval = repeats.shape[1]
+    if n_eval < 3:
+        return None
+
+    grand_mean = np.mean(repeats, axis=0)
+    if not np.all(np.isfinite(grand_mean)):
+        return None
+
+    x_px = np.arange(n_eval, dtype=np.float64)
+
+    # 1. Unconstrained 4-parameter Gaussian pre-fit to locate peak & tail crossover
+    amp_init = float(np.max(grand_mean) - np.min(grand_mean))
+    mu_init = float(np.argmax(grand_mean))
+    bg_init = float(np.min(grand_mean))
+    p0_u = [max(amp_init, 1.0), mu_init, 3.0, bg_init]
+
+    try:
+        popt_u, _ = curve_fit(_gaussian_1d, x_px, grand_mean, p0=p0_u, maxfev=5000)
+    except Exception:
+        popt_u = p0_u
+
+    fit_u = _gaussian_1d(x_px, *popt_u)
+
+    # 2. Evaluate C_median vs. C_mean baselines over post-peak tail
+    c_median = float(np.mean(np.median(repeats, axis=1)))
+    c_mean = float(np.mean(repeats))
+    peak_idx = int(np.clip(np.round(popt_u[1]), 0, n_eval - 1))
+
+    best_c = c_median
+    best_r2_base = -np.inf
+    ss_tot_global = float(np.sum((grand_mean - np.mean(grand_mean)) ** 2))
+
+    for c_val in (c_median, c_mean):
+        post_peak = fit_u[peak_idx:]
+        cross = np.where(post_peak <= c_val)[0]
+        if len(cross) > 0:
+            c_idx = peak_idx + int(cross[0])
+        else:
+            c_idx = peak_idx + int(np.argmin(post_peak))
+
+        diffs = grand_mean[c_idx:] - c_val
+        ss_res = float(np.sum(diffs ** 2))
+        r2_b = 1.0 - (ss_res / ss_tot_global) if ss_tot_global > 0 else 0.0
+        if r2_b > best_r2_base:
+            best_r2_base = r2_b
+            best_c = c_val
+
+    # 3. Constrained 3-parameter Gaussian fit with baseline fixed to best_c
+    p0_f = [max(float(np.max(grand_mean) - best_c), 1.0), float(np.argmax(grand_mean)), 3.0]
+    bounds_f = ([0.0, 0.0, 0.5], [np.inf, float(n_eval - 1), float(n_eval)])
+
+    try:
+        popt_f, pcov_f = curve_fit(
+            lambda x, a, m, s: _gaussian_1d_fixed_c(x, a, m, s, best_c),
+            x_px,
+            grand_mean,
+            p0=p0_f,
+            bounds=bounds_f,
+            maxfev=5000,
+        )
+        amp_f, mu_f, sigma_f = float(popt_f[0]), float(popt_f[1]), float(popt_f[2])
+        mu_err = float(np.sqrt(pcov_f[1, 1])) if np.isfinite(pcov_f[1, 1]) else np.nan
+        sigma_err = float(np.sqrt(pcov_f[2, 2])) if np.isfinite(pcov_f[2, 2]) else np.nan
+    except Exception:
+        amp_f, mu_f, sigma_f = p0_f
+        mu_err, sigma_err = np.nan, np.nan
+
+    fit_f = _gaussian_1d_fixed_c(x_px, amp_f, mu_f, sigma_f, best_c)
+    ss_res_full = float(np.sum((grand_mean - fit_f) ** 2))
+    r2_fit = 1.0 - (ss_res_full / ss_tot_global) if ss_tot_global > 0 else 0.0
+
+    # Map sub-pixel peak(s) back onto full unsplit centerline pixel coordinates
+    if halve_and_flip:
+        peak_indices_full = [mu_f, float((mid_point * 2 - 1) - mu_f)]
+    else:
+        peak_indices_full = [mu_f]
+
+    return {
+        "amp": amp_f,
+        "mu": mu_f,
+        "mu_err": mu_err,
+        "sigma": sigma_f,
+        "sigma_err": sigma_err,
+        "baseline_C": best_c,
+        "r2_baseline": float(best_r2_base),
+        "r2_fit": float(r2_fit),
+        "peak_indices_full": peak_indices_full,
+        "x_pixels": x_px,
+        "grand_mean": grand_mean,
+        "fit_curve": fit_f,
+    }

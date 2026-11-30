@@ -42,6 +42,11 @@ try:
     from .studio_cell_analyser import CellAnalyserTab
 except ImportError:
     from studio_cell_analyser import CellAnalyserTab
+    
+try:
+    from .studio_foci_tracker import FociTrackerTab
+except ImportError:
+    from studio_foci_tracker import FociTrackerTab
 
 
 # =========================================================================
@@ -935,6 +940,10 @@ class ResultsViewerTab(QWidget):
         # 8b. CELL ANALYSER TAB & OPTIONS PANEL (DELEGATED TO studio_cell_analyser.py)
         self.cell_analyser_tab = CellAnalyserTab(self)
         sidebar_layout.addWidget(self.cell_analyser_tab.options_group)
+        
+        # 8c. FOCI TRACKER TAB & OPTIONS PANEL (DELEGATED TO studio_foci_tracker.py)
+        self.foci_tracker_tab = FociTrackerTab(self)
+        sidebar_layout.addWidget(self.foci_tracker_tab.options_group)
 
         # 9. INTENSITY PLOT DISPLAY SETTINGS (SHOWN ONLY ON INTENSITY TAB)
         self.intensity_plot_group = QGroupBox("Intensity Plot Settings")
@@ -1136,6 +1145,9 @@ class ResultsViewerTab(QWidget):
 
         # TAB 4b: Cell Analyser (DELEGATED TO studio_cell_analyser.py)
         self.tabs.addTab(self.cell_analyser_tab, "Cell Analyser")
+        
+        # TAB 4c: Foci Tracker (DELEGATED TO studio_foci_tracker.py)
+        self.tabs.addTab(self.foci_tracker_tab, "Foci Tracker")
 
         # TAB 5: Intensity Distribution (with Top Bar Plot Selector)
         self.tab_stoich = QWidget()
@@ -1199,6 +1211,7 @@ class ResultsViewerTab(QWidget):
         is_spatial = active_tab is self.spatial_tab
         is_field = active_tab is self.single_field_tab
         is_cell = active_tab is self.cell_analyser_tab
+        is_foci = active_tab is self.foci_tracker_tab
         is_intensity = active_tab is self.tab_stoich
         is_msd = active_tab is self.tab_msd
 
@@ -1225,6 +1238,7 @@ class ResultsViewerTab(QWidget):
         self.spatial_tab.options_group.setVisible(is_spatial)
         self.single_field_tab.options_group.setVisible(is_field)
         self.cell_analyser_tab.options_group.setVisible(is_cell)
+        self.foci_tracker_tab.options_group.setVisible(is_foci)
         self.intensity_plot_group.setVisible(is_intensity)
         self.msd_options_group.setVisible(is_msd)
 
@@ -2392,6 +2406,7 @@ class ResultsViewerTab(QWidget):
         self._update_selected_fields_button_state()
         self.clear_fits()
         self.cell_analyser_tab.sync_field_from_parent()
+        self.foci_tracker_tab.sync_field_from_parent()
         self.refresh_all_plots()
 
     def on_field_changed(self):
@@ -2442,6 +2457,7 @@ class ResultsViewerTab(QWidget):
         self.field_selector.blockSignals(False)
         self.populate_field_images()
         self.cell_analyser_tab.populate_fields()
+        self.foci_tracker_tab.populate_fields()
         self.refresh_all_plots()
 
     # ================= DIRECTORY & TRAJECTORY SCANNING =================
@@ -3446,6 +3462,8 @@ class ResultsViewerTab(QWidget):
                 self.update_single_field_plot()
             elif tab_widget is self.cell_analyser_tab:
                 self.cell_analyser_tab.plot(summary_df)
+            elif tab_widget is self.foci_tracker_tab:
+                self.foci_tracker_tab.plot(summary_df)
             elif tab_widget is self.tab_stoich:
                 self.plot_intensity_distribution(summary_df)
             elif tab_widget is self.tab_msd:
