@@ -2638,7 +2638,7 @@ if __name__ == "__main__":
     parser.add_argument("--frame_avg", type=int, default=5, help="Number of frames to average")
     parser.add_argument("--num_frames", type=int, default=0, help="Number of frames to process (0 = all)")
     parser.add_argument("--ALEX", type=str, default="False", help="Enable ALEX alternating excitation (True/False)")
-    parser.add_argument("--pixel_size", type=float, default=0.120, help="Pixel size in micrometers")
+    parser.add_argument("--pixel_size", type=float, default=0.051, help="Pixel size in micrometers")
     
     # Segmentation & Masking
     parser.add_argument("--mask_type", type=str, default="AI", choices=["AI", "BF", "FL_AI", "THRESHOLD", "WHOLE", "MANUAL", "file"], help="Mask generation mode")

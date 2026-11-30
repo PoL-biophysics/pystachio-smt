@@ -456,7 +456,8 @@ class PreprocessParams:
         self.manual_registration = kwargs.get('manual_registration', False)
         self.manual_pairs = kwargs.get('manual_pairs', 10)
         
-        self.pixel_size = kwargs.get('pixel_size', 0.120)
+        self.pixel_size = kwargs.get('pixel_size', 0.051)
+        self.frame_time = kwargs.get('frame_time', 0.005)
         self.num_channels = kwargs.get('num_channels', 1)
         self.use_channel = kwargs.get('use_channel', 'L')
         self.channel = kwargs.get('use_channel', 'L')
@@ -925,6 +926,13 @@ class PreprocessingTab(QWidget):
         self.spin_pixel_size.setRange(0.0001, 10.0)
         self.spin_pixel_size.setValue(0.120)
         self.spin_pixel_size.setSuffix(" μm/px")
+        
+        self.spin_frame_time = NoScrollDoubleSpinBox()
+        self.spin_frame_time.setDecimals(4)
+        self.spin_frame_time.setRange(0.0001, 100.0)
+        self.spin_frame_time.setSingleStep(0.001)
+        self.spin_frame_time.setValue(0.005)
+        self.spin_frame_time.setSuffix(" s")
 
         self.combo_num_channels = NoScrollComboBox()
         self.combo_num_channels.addItems(["1", "2"])
@@ -953,6 +961,7 @@ class PreprocessingTab(QWidget):
         btn_run_video.clicked.connect(lambda: self.run_task("video"))
 
         acq_layout.addRow("Pixel Size:", self.spin_pixel_size)
+        acq_layout.addRow("Frame Time:", self.spin_frame_time)
         acq_layout.addRow("Channels:", self.combo_num_channels)
         acq_layout.addRow("Target Channel:", self.combo_use_channel)
         acq_layout.addRow("Start Channel:", self.combo_start_channel)
@@ -1336,6 +1345,9 @@ class PreprocessingTab(QWidget):
                 if key in ['pixel_size', 'pixelsize', 'pxsize']:
                     m = re.search(r"[-+]?\d*\.\d+|\d+", val)
                     if m: self.spin_pixel_size.setValue(float(m.group()))
+                elif key in ['frame_time']:
+                    m = re.search(r"[-+]?\d*\.\d+|\d+", val)
+                    if m: self.spin_frame_time.setValue(float(m.group()))
                 elif key in ['num_channels', 'channels']:
                     m = re.search(r"\d+", val)
                     if m and self.combo_num_channels.findText(m.group()) != -1:
@@ -1455,6 +1467,7 @@ class PreprocessingTab(QWidget):
 
         return {
             'pixel_size': str(self.spin_pixel_size.value()),
+            'frame_time': str(self.spin_frame_time.value()),
             'alex': 'True' if self.chk_alex.isChecked() else 'False',
             'num_frames': str(self.spin_num_frames.value()),
             'frame_avg': str(self.spin_frame_avg.value()),
@@ -1990,6 +2003,7 @@ class PreprocessingTab(QWidget):
             single_reg_target=target,
             save_dir=self.txt_save_dir.text().strip(),
             pixel_size=self.spin_pixel_size.value(),
+            frame_time=self.spin_frame_time.value(),
             num_channels=int(self.combo_num_channels.currentText()),
             use_channel=self.combo_use_channel.currentText(),
             start_channel=self.combo_start_channel.currentText(),
