@@ -6,6 +6,7 @@ Features:
   - Directly imports sibling modules (pystachio_smt, fields_of_view, preprocess) from the
     same package directory without hardcoded paths or subprocess overhead.
   - Safe Windows path globbing supporting wildcards across subdirectories.
+  - Upfront discovery and summary printout of all matched FL and BF pairs for easy debugging.
   - Explicit debug logging for file pattern matching and path lookups.
   - Supports channel-specific configuration files (--config-left and --config-right) for
     independent tracking/postprocessing parameters per channel.
@@ -14,12 +15,12 @@ Features:
   - Passes local relative video filenames inside cwd=work_dir for proper PySTACHIO .mat generation.
   - Absolute path resolution for config overrides (roi_file, bead_path, model, tmats_path) and
     float threshold extraction from .dat parameter files.
+  - Priority transformation matrix lookup (configured tmats_path -> config_dir -> recalculate).
   - Unbuffered logging output for clean, chronological pipeline log tracking.
   - Flexible subset range input via '-r 8,12', '-r 8-12', '-r "(8,12)"', or '-r 30,max'.
   - Command-line task overrides via '--task' / '--tasks' (e.g. '--task track,postprocess').
   - Custom prefix matching via '-p' / '--video-prefix' and '-b' / '--bf-prefix'.
-  - Centralized master bead outputs in config_dir (transformation_matrix.npy, summed_beads*, 
-    Registered_overlay_*, ncc_scores.*, registration.csv).
+  - Centralized bead outputs (configured tmats_path & config_dir artifacts).
   - Muted TensorFlow C++ noise and Python warnings.
 """
 
@@ -119,6 +120,43 @@ def normalize_path(path: Path | str) -> Path:
     """
     p = Path(path)
     return p.absolute() if not p.is_absolute() else p
+
+
+def get_target_tmats_path(config_dir: Path, config_params: dict) -> Path:
+    """
+    Resolves the configured tmats_path against config_dir while preserving drive letters
+    and collapsing '..' segments. Falls back to config_dir / 'transformation_matrix.npy'.
+    """
+    raw_tmats = str(config_params.get("tmats_path", "")).strip().strip("'\"")
+    if not raw_tmats:
+        return normalize_path(config_dir / "transformation_matrix.npy")
+
+    cand = Path(raw_tmats)
+    if not cand.is_absolute():
+        cand = config_dir / cand
+
+    resolved = Path(os.path.normpath(os.path.abspath(str(cand))))
+    if resolved.suffix.lower() not in {".npy", ".mat"}:
+        resolved = resolved / "transformation_matrix.npy"
+    return resolved
+
+
+def find_existing_tmats(config_dir: Path, config_params: dict) -> Path | None:
+    """
+    Searches for an existing transformation matrix in priority order:
+      1. Configured tmats_path
+      2. config_dir / 'transformation_matrix.npy'
+    Returns None if neither exists (signaling that bead registration is required).
+    """
+    configured_tmats = get_target_tmats_path(config_dir, config_params)
+    if configured_tmats.is_file():
+        return configured_tmats
+
+    config_dir_tmats = normalize_path(config_dir / "transformation_matrix.npy")
+    if config_dir_tmats.is_file():
+        return config_dir_tmats
+
+    return None
 
 
 def parse_config(config_path: Path) -> dict:
@@ -248,46 +286,74 @@ def prepare_step_config(config_path: Path, target_task: str, overrides: dict = N
     return temp_config_path
 
 
-def purge_all_stale_matrices(config_dir: Path, root_dir: Path):
+def purge_all_stale_matrices(config_dir: Path, root_dir: Path, target_tmats: Path | None = None):
     """
-    If no master transformation_matrix.npy exists in config_dir, remove all lingering
-    transformation_matrix.npy files across all subdirectories to force clean bead registration.
+    If no transformation matrix exists at either target_tmats or config_dir, remove lingering
+    transformation_matrix.npy files only within subdirectories of config_dir
+    (never in parent directories, sibling subdirectories, or target_tmats).
     """
-    master_tmats = config_dir / "transformation_matrix.npy"
-    if master_tmats.exists():
+    config_dir_norm = normalize_path(config_dir)
+    target_tmats_norm = normalize_path(target_tmats) if target_tmats else (config_dir_norm / "transformation_matrix.npy")
+    config_tmats_norm = config_dir_norm / "transformation_matrix.npy"
+
+    if target_tmats_norm.is_file() or config_tmats_norm.is_file():
         return
 
-    print("\n[Pipeline Setup] Master transformation_matrix.npy not found in config directory.", flush=True)
-    print("[Pipeline Setup] Purging all stray transformation_matrix.npy files across subfolders...", flush=True)
+    print("\n[Pipeline Setup] Transformation matrix not found in tmats_path or config directory.", flush=True)
+    print("[Pipeline Setup] Purging stray transformation_matrix.npy files in subdirectories...", flush=True)
 
-    search_paths = [config_dir, root_dir]
-    if config_dir.parent.exists():
-        search_paths.append(config_dir.parent)
+    search_bases = [config_dir_norm]
+    root_dir_norm = normalize_path(root_dir)
+    if config_dir_norm in root_dir_norm.parents:
+        search_bases.append(root_dir_norm)
 
+    seen: set[str] = set()
     purged_count = 0
-    for search_base in search_paths:
+    protected_keys = {
+        os.path.normcase(str(target_tmats_norm)),
+        os.path.normcase(str(config_tmats_norm)),
+    }
+
+    for search_base in search_bases:
+        if not search_base.exists():
+            continue
         for stale in search_base.rglob("transformation_matrix.npy"):
+            stale_norm = normalize_path(stale)
+            norm_key = os.path.normcase(str(stale_norm))
+            if norm_key in seen or norm_key in protected_keys:
+                continue
+            seen.add(norm_key)
+
+            # Only purge from subdirectories strictly inside config_dir
+            if config_dir_norm not in stale_norm.parents or stale_norm.parent == config_dir_norm:
+                continue
+
             try:
-                stale.unlink()
-                print(f"  - Deleted stale matrix: {stale}", flush=True)
+                stale_norm.unlink()
+                print(f"  - Deleted stale matrix: {stale_norm}", flush=True)
                 purged_count += 1
             except OSError as e:
-                print(f"  - Warning: Could not delete {stale}: {e}", flush=True)
+                print(f"  - Warning: Could not delete {stale_norm}: {e}", flush=True)
 
     if purged_count == 0:
-        print("  - No stray matrices found. Ready for fresh bead registration.\n", flush=True)
+        print("  - No stray matrices found in subdirectories. Ready for fresh bead registration.\n", flush=True)
     else:
         print(f"  - Successfully purged {purged_count} stray matrix file(s).\n", flush=True)
 
 
-def move_bead_outputs_to_config_dir(work_dir: Path, config_dir: Path, config_params: dict = None):
+def move_bead_outputs_to_config_dir(
+    work_dir: Path,
+    config_dir: Path,
+    config_params: dict = None,
+    target_tmats: Path | None = None
+):
     """
-    Copies bead registration artifacts into config_dir without ever deleting or
-    overwriting an existing master transformation_matrix.npy.
+    Copies bead registration artifacts into config_dir and saves transformation_matrix.npy
+    to target_tmats without ever deleting or overwriting an existing master file.
     """
     config_dir_norm = normalize_path(config_dir)
-    master_tmats = config_dir_norm / "transformation_matrix.npy"
-    master_tmats_key = os.path.normcase(str(master_tmats))
+    target_tmats_norm = normalize_path(target_tmats) if target_tmats else (config_dir_norm / "transformation_matrix.npy")
+    target_tmats_key = os.path.normcase(str(target_tmats_norm))
     results_dir = normalize_path(work_dir) / "results"
 
     search_dirs = [normalize_path(work_dir), results_dir, config_dir_norm.parent]
@@ -333,19 +399,17 @@ def move_bead_outputs_to_config_dir(work_dir: Path, config_dir: Path, config_par
                 src_abs = normalize_path(file_path)
                 dest_abs = config_dir_norm / file_path.name
 
-                # Skip if source and destination point to the exact same file
-                if os.path.normcase(str(src_abs)) == os.path.normcase(str(dest_abs)):
-                    continue
-
-                if file_path.name == "transformation_matrix.npy":
-                    # Only promote to master if no master matrix exists yet; never overwrite or unlink
-                    if not master_tmats.exists() and os.path.normcase(str(src_abs)) != master_tmats_key:
-                        shutil.copy2(str(src_abs), str(master_tmats))
-                        print(f"[Pipeline Sync] Saved master transformation_matrix.npy -> {master_tmats}", flush=True)
+                if file_path.name in {"transformation_matrix.npy", target_tmats_norm.name}:
+                    # Only promote to target_tmats if no matrix exists there yet; never overwrite or unlink
+                    if not target_tmats_norm.exists() and os.path.normcase(str(src_abs)) != target_tmats_key:
+                        target_tmats_norm.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(str(src_abs), str(target_tmats_norm))
+                        print(f"[Pipeline Sync] Saved transformation matrix -> {target_tmats_norm}", flush=True)
                 else:
+                    if os.path.normcase(str(src_abs)) == os.path.normcase(str(dest_abs)):
+                        continue
                     try:
                         shutil.copy2(str(src_abs), str(dest_abs))
-                        print(f"[Pipeline Sync] Copied bead artifact {file_path.name} -> {dest_abs}", flush=True)
                     except OSError as e:
                         print(f"Warning: Could not copy {file_path.name}: {e}", flush=True)
 
@@ -355,110 +419,203 @@ def find_pair_files(
     i: int,
     video_prefix: str,
     bf_prefix: str | None = None,
-    static_bf_path: Path | None = None
+    static_bf_path: Path | None = None,
+    verbose: bool = True
 ) -> tuple[Path | None, Path | None]:
-    """Locates FL (index i) and BF (index i-1 or static bf_path) files across flat and nested directories using prefixes and safe_glob."""
+    """Locates FL (index i) and BF (index i-1 or static bf_path) files across flat and nested directories with strict index boundaries."""
     bf_num = i - 1
     effective_bf_prefix = bf_prefix if (bf_prefix and bf_prefix.strip()) else video_prefix
+
+    def glob_to_regex(fragment: str) -> str:
+        out = []
+        for ch in fragment:
+            if ch == '*':
+                out.append('.*')
+            elif ch == '?':
+                out.append('.')
+            else:
+                out.append(re.escape(ch))
+        return ''.join(out)
+
+    def make_index_regex(pref: str, idx: int) -> re.Pattern:
+        leaf = pref.replace('\\', '/').split('/')[-1]
+        if leaf:
+            return re.compile(rf"(?:{glob_to_regex(leaf)}|ffield_){idx}(?:[^0-9]|$)")
+        return re.compile(rf"(?:^|[^0-9]){idx}(?:[^0-9]|$)")
 
     def execute_glob(pref: str, idx: int) -> Path | None:
         if not pref:
             return None
         pref_clean = pref.replace('\\', '/')
+        idx_re = make_index_regex(pref_clean, idx)
         patterns = [
             f"{pref_clean}{idx}.tif",
             f"{pref_clean}{idx}.tiff",
             f"{pref_clean}{idx}_*.tif",
             f"{pref_clean}{idx}_*.tiff",
-            f"{pref_clean}{idx}*.tif",
-            f"{pref_clean}{idx}*.tiff",
-            f"{pref_clean}{idx}*"
+            f"{pref_clean}{idx}/*.tif",
+            f"{pref_clean}{idx}/*.tiff",
+            f"{pref_clean}{idx}_*/*.tif",
+            f"{pref_clean}{idx}_*/*.tiff",
+            f"{pref_clean}{idx}*/*.tif",
+            f"{pref_clean}{idx}*/*.tiff",
         ]
         for pat in patterns:
             matches = safe_glob(pat)
             valid = [
-                Path(m) for m in matches 
-                if ("results" not in Path(m).parts) and Path(m).suffix.lower() in ['.tif', '.tiff']
+                Path(m) for m in matches
+                if Path(m).is_file()
+                and not any(part == "results" or part.endswith("_results") for part in Path(m).parts)
+                and Path(m).suffix.lower() in ['.tif', '.tiff']
+                and idx_re.search(str(Path(m)).replace('\\', '/'))
             ]
             if valid:
                 found = sorted(valid)[0]
-                print(f"[DEBUG FILE MATCH] Pattern '{pat}' -> Found: {found}", flush=True)
+                if verbose:
+                    print(f"[DEBUG FILE MATCH] Pattern '{pat}' -> Found: {found}", flush=True)
                 return found
         return None
 
-    print(f"[DEBUG PAIR SEARCH] --- Index {i} ---", flush=True)
-    print(f"[DEBUG PAIR SEARCH] FL Prefix: '{video_prefix}' (Target Index: {i})", flush=True)
+    if verbose:
+        print(f"[DEBUG PAIR SEARCH] --- Index {i} ---", flush=True)
+        print(f"[DEBUG PAIR SEARCH] FL Prefix: '{video_prefix}' (Target Index: {i})", flush=True)
     fl_file = execute_glob(video_prefix, i)
 
-    print(f"[DEBUG PAIR SEARCH] BF Prefix: '{effective_bf_prefix}' (Target Index: {bf_num})", flush=True)
+    if verbose:
+        print(f"[DEBUG PAIR SEARCH] BF Prefix: '{effective_bf_prefix}' (Target Index: {bf_num})", flush=True)
     bf_file = execute_glob(effective_bf_prefix, bf_num)
 
-    # Fallback search if direct safe_glob failed
+    # Fallback search with strict non-digit boundary after the index
     if not fl_file or not bf_file:
-        v_clean = video_prefix.replace('\\', '/')
-        bf_clean = effective_bf_prefix.replace('\\', '/')
+        fl_re = make_index_regex(video_prefix, i)
+        bf_re = make_index_regex(effective_bf_prefix, bf_num)
 
-        for p in root_dir.rglob("*.tif"):
-            if "results" in p.parts:
+        for p in sorted(root_dir.rglob("*.tif*")):
+            if not p.is_file() or p.suffix.lower() not in ['.tif', '.tiff']:
+                continue
+            if any(part == "results" or part.endswith("_results") for part in p.parts):
                 continue
             p_str = str(p).replace('\\', '/')
-            p_name = p.name
 
-            if not fl_file:
-                if (f"{v_clean}{i}" in p_str) or (f"{v_clean}{i}" in p_name) or (f"ffield_{i}" in p_name):
-                    fl_file = p
+            if not fl_file and fl_re.search(p_str):
+                fl_file = p
+                if verbose:
                     print(f"[DEBUG FILE MATCH] RGLOB Fallback FL -> Found: {fl_file}", flush=True)
-            if not bf_file:
-                if (f"{bf_clean}{bf_num}" in p_str) or (f"{bf_clean}{bf_num}" in p_name) or (f"ffield_{bf_num}" in p_name):
-                    bf_file = p
+            elif not bf_file and bf_re.search(p_str):
+                bf_file = p
+                if verbose:
                     print(f"[DEBUG FILE MATCH] RGLOB Fallback BF -> Found: {bf_file}", flush=True)
+
+            if fl_file and bf_file:
+                break
 
     # Fallback to a single static brightfield file if specified in config (e.g. ./data/brightfield.tif)
     if not bf_file and static_bf_path and static_bf_path.is_file():
         bf_file = static_bf_path
-        print(f"[DEBUG FILE MATCH] Using static BF file -> {bf_file}", flush=True)
+        if verbose:
+            print(f"[DEBUG FILE MATCH] Using static BF file -> {bf_file}", flush=True)
 
-    if not fl_file:
-        print(f"[DEBUG PAIR SEARCH] WARNING: FL File missing for index {i}", flush=True)
-    if not bf_file:
-        print(f"[DEBUG PAIR SEARCH] WARNING: BF File missing for index {bf_num} (Pair Index {i})", flush=True)
+    if verbose:
+        if not fl_file:
+            print(f"[DEBUG PAIR SEARCH] WARNING: FL File missing for index {i}", flush=True)
+        if not bf_file:
+            print(f"[DEBUG PAIR SEARCH] WARNING: BF File missing for index {bf_num} (Pair Index {i})", flush=True)
 
     return fl_file, bf_file
 
 
+def discover_and_print_pairs(
+    root_dir: Path,
+    video_prefix: str,
+    bf_prefix: str | None,
+    start: int,
+    end: int,
+    step: int,
+    static_bf_path: Path | None = None
+) -> list[tuple[int, Path | None, Path | None]]:
+    """
+    Resolves all (FL, BF) file pairs across the target range upfront and prints
+    a structured summary table at the start of execution for easy debugging.
+    """
+    pair_indices = list(range(start, end + 1, step))
+    resolved_pairs: list[tuple[int, Path | None, Path | None]] = []
+
+    for i in pair_indices:
+        fl_file, bf_file = find_pair_files(
+            root_dir,
+            i,
+            video_prefix,
+            bf_prefix,
+            static_bf_path=static_bf_path,
+            verbose=False
+        )
+        resolved_pairs.append((i, fl_file, bf_file))
+
+    print("==================================================", flush=True)
+    print(f"MATCHED FL / BF PAIRS SUMMARY (Target Range: {start} to {end}, step={step})", flush=True)
+    print("==================================================", flush=True)
+
+    complete_count = 0
+    for pair_idx, (i, fl_file, bf_file) in enumerate(resolved_pairs, 1):
+        bf_num = i - 1
+        is_complete = bool(fl_file and bf_file)
+        if is_complete:
+            complete_count += 1
+            status_tag = ""
+        else:
+            status_tag = " [INCOMPLETE - WILL SKIP IN PREPROCESS]"
+
+        fl_display = str(fl_file) if fl_file else "<MISSING>"
+        bf_display = str(bf_file) if bf_file else "<MISSING>"
+
+        print(f"  Pair {pair_idx} [FL {i} / BF {bf_num}]{status_tag}:", flush=True)
+        print(f"    FL: {fl_display}", flush=True)
+        print(f"    BF: {bf_display}", flush=True)
+
+    total_count = len(resolved_pairs)
+    missing_count = total_count - complete_count
+    print("--------------------------------------------------", flush=True)
+    print(f"Summary: {complete_count}/{total_count} complete FL/BF pair(s) matched"
+          + (f" ({missing_count} incomplete/missing)." if missing_count else "."), flush=True)
+    print("==================================================\n", flush=True)
+
+    return resolved_pairs
+
+
 def detect_max_pair(root_dir: Path, video_prefix: str) -> int:
-    """Scans current and nested subdirectories for the highest pair index using video_prefix and safe_glob."""
+    """Scans current and nested subdirectories for the highest pair index matching video_prefix."""
     max_idx = 0
     if not video_prefix:
         return max_idx
 
-    pref_clean = video_prefix.replace('\\', '/')
-    pattern = f"{pref_clean}*"
-    matches = safe_glob(pattern)
+    def _glob_to_re(fragment: str) -> str:
+        return ''.join('.*' if c == '*' else ('.' if c == '?' else re.escape(c)) for c in fragment)
 
-    if not matches and not any(c in pref_clean for c in ['*', '?']):
-        matches = [str(p) for p in root_dir.rglob("*.tif") if "results" not in p.parts]
+    pref_clean = video_prefix.replace('\\', '/')
+    leaf_prefix = pref_clean.split('/')[-1]
+    if leaf_prefix:
+        idx_re = re.compile(rf"(?:{_glob_to_re(leaf_prefix)}|ffield_)(\d+)(?:[^0-9]|$)")
+    else:
+        idx_re = re.compile(r"(?:^|[^0-9])(\d+)(?:[^0-9]|$)")
+
+    matches = safe_glob(f"{pref_clean}*")
+    if not matches:
+        matches = [str(p) for p in root_dir.rglob("*.tif*") if "results" not in p.parts]
 
     for m in matches:
         p = Path(m)
-        if "results" in p.parts:
+        if any(part == "results" or part.endswith("_results") for part in p.parts):
             continue
-        name = p.name
-        if "ffield_" in name:
-            match = re.search(r'ffield_(\d+)', name)
-            if match:
-                max_idx = max(max_idx, int(match.group(1)))
-        else:
-            match = re.search(r'(\d+)', name)
-            if match:
-                max_idx = max(max_idx, int(match.group(1)))
+        match = idx_re.search(str(p).replace('\\', '/'))
+        if match:
+            max_idx = max(max_idx, int(match.group(1)))
 
     if max_idx == 0:
         for folder in root_dir.rglob("*"):
             if folder.is_dir() and "field" in folder.name.lower():
-                m = re.search(r'\d+', folder.name)
+                m = re.search(r'(\d+)(?:[^0-9]|$)', folder.name)
                 if m:
-                    max_idx = max(max_idx, int(m.group()))
+                    max_idx = max(max_idx, int(m.group(1)))
 
     print(f"[DEBUG MAX INDEX] Auto-detected highest pair index: {max_idx}", flush=True)
     return max_idx
@@ -467,7 +624,15 @@ def detect_max_pair(root_dir: Path, video_prefix: str) -> int:
 # ==============================================================================
 # PIPELINE STAGES
 # ==============================================================================
-def step_1_preprocessing(config_path: Path, video_prefix: str, bf_prefix: str | None, start: int, end: int, step: int):
+def step_1_preprocessing(
+    config_path: Path,
+    video_prefix: str,
+    bf_prefix: str | None,
+    start: int,
+    end: int,
+    step: int,
+    precomputed_pairs: list[tuple[int, Path | None, Path | None]] | None = None
+):
     """Step 1: Batch Preprocessing using preprocess.py (with ALEX deinterleaving)"""
     print("\n==================================================", flush=True)
     print("STEP 1: PREPROCESSING (preprocess)", flush=True)
@@ -482,13 +647,19 @@ def step_1_preprocessing(config_path: Path, video_prefix: str, bf_prefix: str | 
     except ImportError as exc:
         sys.exit(f"ERROR: Could not import preprocess module from '{SCRIPT_DIR}': {exc}")
 
-    master_tmats = config_dir / "transformation_matrix.npy"
+    # Search priority: 1) configured tmats_path, 2) config_dir, 3) recalculate & save to target_tmats
+    target_tmats = get_target_tmats_path(config_dir, config_params)
+    existing_tmats = find_existing_tmats(config_dir, config_params)
 
-    # Clean stray matrices across subfolders if master matrix is missing
-    purge_all_stale_matrices(config_dir, root_dir)
+    if existing_tmats is None:
+        purge_all_stale_matrices(config_dir, root_dir, target_tmats=target_tmats)
+        move_bead_outputs_to_config_dir(root_dir, config_dir, config_params, target_tmats=target_tmats)
+        existing_tmats = find_existing_tmats(config_dir, config_params)
 
-    # Initial sweep for any bead artifacts sitting in parent/bead folders
-    move_bead_outputs_to_config_dir(root_dir, config_dir, config_params)
+    if existing_tmats is not None:
+        print(f"[Pipeline Setup] Using existing transformation matrix: {existing_tmats}", flush=True)
+    else:
+        print(f"[Pipeline Setup] No transformation matrix found in tmats_path or config_dir. Will calculate and save to: {target_tmats}", flush=True)
 
     # Resolve optional static BF file from config if bf_path points to an actual file
     static_bf_path = None
@@ -502,7 +673,8 @@ def step_1_preprocessing(config_path: Path, video_prefix: str, bf_prefix: str | 
     path_keys = ["roi_file", "bead_path", "model"]
     base_overrides = {}
 
-    base_overrides["tmats_path"] = str(master_tmats)
+    active_tmats = existing_tmats if existing_tmats is not None else target_tmats
+    base_overrides["tmats_path"] = str(active_tmats)
 
     for key in path_keys:
         val = config_params.get(key, "").strip()
@@ -522,12 +694,18 @@ def step_1_preprocessing(config_path: Path, video_prefix: str, bf_prefix: str | 
     resolved_threshold = resolve_threshold_param(raw_thresh, config_dir, default="0.5")
     base_overrides["threshold_param"] = resolved_threshold
 
-    pair_indices = list(range(start, end + 1, step))
-    total_pairs = len(pair_indices)
+    if precomputed_pairs is not None:
+        pairs_to_run = precomputed_pairs
+    else:
+        pairs_to_run = [
+            (i, *find_pair_files(root_dir, i, video_prefix, bf_prefix, static_bf_path=static_bf_path))
+            for i in range(start, end + 1, step)
+        ]
 
-    for pair_idx, i in enumerate(pair_indices, 1):
+    total_pairs = len(pairs_to_run)
+
+    for pair_idx, (i, fl_file, bf_file) in enumerate(pairs_to_run, 1):
         bf_num = i - 1
-        fl_file, bf_file = find_pair_files(root_dir, i, video_prefix, bf_prefix, static_bf_path=static_bf_path)
 
         if not fl_file or not bf_file:
             print(f"Skipping Pair {pair_idx}/{total_pairs} (Index {i}): No matching FL/BF pair found.", flush=True)
@@ -537,11 +715,13 @@ def step_1_preprocessing(config_path: Path, video_prefix: str, bf_prefix: str | 
         results_dir = work_dir / "results"
         results_dir.mkdir(parents=True, exist_ok=True)
 
-        local_tmats = work_dir / "transformation_matrix.npy"
+        # Re-check existing tmats on each iteration so Pair 2+ reuses any matrix created in Pair 1
+        existing_tmats = find_existing_tmats(config_dir, config_params)
+        current_tmats = existing_tmats if existing_tmats is not None else target_tmats
 
-        # Copy master transformation matrix into current field folder if available
-        if master_tmats.exists() and not local_tmats.exists():
-            shutil.copy(master_tmats, local_tmats)
+        local_tmats = work_dir / "transformation_matrix.npy"
+        if existing_tmats is not None and not local_tmats.exists():
+            shutil.copy2(str(existing_tmats), str(local_tmats))
 
         fl_rel = fl_file.name
         bf_rel = os.path.relpath(normalize_path(bf_file), work_dir)
@@ -558,8 +738,7 @@ def step_1_preprocessing(config_path: Path, video_prefix: str, bf_prefix: str | 
         overrides["video_path"] = fl_rel
         overrides["bf_path"] = bf_rel
         overrides["save_dir"] = "./results"
-        if master_tmats.exists():
-            overrides["tmats_path"] = str(master_tmats)
+        overrides["tmats_path"] = str(current_tmats)
 
         merged = {**config_params, **overrides}
 
@@ -585,7 +764,7 @@ def step_1_preprocessing(config_path: Path, video_prefix: str, bf_prefix: str | 
             "--cell_fit_err", str(merged.get("cell_fit_err", "0.0")),
             "--inv_bf", str(merged.get("inv_bf", "False")),
             "--mask_prefix", str(merged.get("mask_prefix", "mask")),
-            "--tmats_path", str(merged.get("tmats_path", "transformation_matrix.npy")),
+            "--tmats_path", str(merged.get("tmats_path", str(current_tmats))),
             "--roi_channel", str(merged.get("roi_channel", "L")),
             "--roi_file", str(merged.get("roi_file", "")),
             "--manual_registration", str(merged.get("manual_registration", "False")),
@@ -601,8 +780,9 @@ def step_1_preprocessing(config_path: Path, video_prefix: str, bf_prefix: str | 
         else:
             subprocess.run([sys.executable, str(preprocess.__file__), *cli_args], cwd=work_dir, check=True)
 
-        # Sweep all bead artifacts into config_dir
-        move_bead_outputs_to_config_dir(work_dir, config_dir, config_params)
+        # Sweep all bead artifacts into config_dir and promote transformation_matrix.npy to target_tmats
+        move_bead_outputs_to_config_dir(work_dir, config_dir, config_params, target_tmats=target_tmats)
+
 
 def find_raw_tracking_files(root_dir: Path, video_prefix: str, target_indices: list[int]) -> list[Path]:
     """
@@ -660,6 +840,7 @@ def find_raw_tracking_files(root_dir: Path, video_prefix: str, target_indices: l
                 _add_if_valid(Path(m))
 
     return found_files
+
 
 def step_2_tracking(
     tracking_config_path: Path,
@@ -854,11 +1035,14 @@ def step_3_fields_of_view(config_path: Path, tmats_path: str):
     num_channels = int(config_params.get("num_channels", 1))
     channel = config_params.get("channel", config_params.get("use_channel", "L"))
 
-    tmats_file = config_dir / "transformation_matrix.npy"
-    if not tmats_file.exists() and tmats_path:
-        cand_tmats = Path(tmats_path) if Path(tmats_path).is_absolute() else normalize_path(config_dir / tmats_path)
-        if cand_tmats.exists():
+    # Search priority: 1) configured tmats_path, 2) config_dir, 3) fallback CLI argument
+    tmats_file = find_existing_tmats(config_dir, config_params)
+    if tmats_file is None and tmats_path:
+        cand_tmats = Path(tmats_path) if Path(tmats_path).is_absolute() else Path(os.path.normpath(os.path.abspath(str(config_dir / tmats_path))))
+        if cand_tmats.is_file():
             tmats_file = cand_tmats
+    if tmats_file is None:
+        tmats_file = get_target_tmats_path(config_dir, config_params)
 
     folder_name = str(config_dir)
     save_dir = str(config_dir)
@@ -1001,7 +1185,33 @@ def main():
 
     try:
         if run_preprocess:
-            step_1_preprocessing(config_path, video_prefix, bf_prefix, start_val, end_val, args.step)
+            config_dir = normalize_path(config_path.parent)
+            static_bf_path = None
+            raw_bf_cfg = config_params.get("bf_path", "").strip()
+            if raw_bf_cfg:
+                cand_bf = Path(raw_bf_cfg) if Path(raw_bf_cfg).is_absolute() else normalize_path(config_dir / raw_bf_cfg)
+                if cand_bf.is_file():
+                    static_bf_path = cand_bf
+
+            matched_pairs = discover_and_print_pairs(
+                root_dir,
+                video_prefix,
+                bf_prefix,
+                start_val,
+                end_val,
+                args.step,
+                static_bf_path=static_bf_path
+            )
+
+            step_1_preprocessing(
+                config_path,
+                video_prefix,
+                bf_prefix,
+                start_val,
+                end_val,
+                args.step,
+                precomputed_pairs=matched_pairs
+            )
 
         if tracking_tasks:
             step_2_tracking(

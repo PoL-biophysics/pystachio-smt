@@ -1565,8 +1565,17 @@ class AnalysisPipeline:
 
     def process_brightfield(self, raw_shape, sr, tmats):
         bf_sum, bf_cropped, bf_R_cropped = None, None, None
-        if self.bf_path and os.path.exists(self.bf_path):
-            bf_img = img_as_float64(io.imread(self.bf_path))
+        if self.bf_path:
+            norm_bf_path = os.path.normpath(os.path.abspath(self.bf_path))
+            if not os.path.exists(norm_bf_path) and os.name == "nt" and not norm_bf_path.startswith("\\\\?\\"):
+                ext_bf_path = "\\\\?\\" + norm_bf_path
+                if os.path.exists(ext_bf_path):
+                    norm_bf_path = ext_bf_path
+            if not os.path.exists(norm_bf_path):
+                print(f"[AnalysisPipeline] WARNING: Brightfield path does not exist: '{norm_bf_path}' (raw: '{self.bf_path}')", flush=True)
+                return bf_sum, bf_cropped, bf_R_cropped
+            print(f"[AnalysisPipeline] Loading Brightfield image from: '{norm_bf_path}'", flush=True)
+            bf_img = img_as_float64(io.imread(norm_bf_path))
             bf_sum = np.sum(bf_img, axis=0) if bf_img.ndim == 3 else bf_img
             
             bf_height, bf_width = bf_sum.shape[0], bf_sum.shape[1]
@@ -2144,7 +2153,16 @@ class AnalysisPipeline:
         fl_avg = np.mean(target_chan[:int(getattr(self.args, 'frame_avg', 5))], axis=0).astype(np.uint16) if target_chan is not None else None
 
         mask_type = getattr(self.args, 'mask_type', 'AI')
-        img_for_masking = bf_cropped if (mask_type == "BF" and bf_cropped is not None) else fl_avg
+        if mask_type == "BF":
+            if bf_cropped is None:
+                raise FileNotFoundError(
+                    f"mask_type='BF' was requested, but no valid brightfield image could be loaded from bf_path='{self.bf_path}'."
+                )
+            img_for_masking = bf_cropped
+            print(f"[AnalysisPipeline] Segmentation input: Brightfield image (shape={img_for_masking.shape})", flush=True)
+        else:
+            img_for_masking = fl_avg
+            print(f"[AnalysisPipeline] Segmentation input: Fluorescence average ({self.channel}, shape={img_for_masking.shape if img_for_masking is not None else None})", flush=True)
 
         if mask_type in ["AI", "BF", "FL_AI"]:
             if self.model_type == "omnitorch":

@@ -928,7 +928,7 @@ class PreprocessingTab(QWidget):
         self.spin_pixel_size.setSuffix(" μm/px")
         
         self.spin_frame_time = NoScrollDoubleSpinBox()
-        self.spin_frame_time.setDecimals(4)
+        self.spin_frame_time.setDecimals(6)
         self.spin_frame_time.setRange(0.0001, 100.0)
         self.spin_frame_time.setSingleStep(0.001)
         self.spin_frame_time.setValue(0.005)
