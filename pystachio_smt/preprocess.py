@@ -977,6 +977,8 @@ class BeadRegistrar:
 class MaskEditor:
     """Interactive Mask Editor GUI component."""
     def __init__(self, mask, bf_img=None, fl_img=None, image_dict=None, rect_width=14, alpha=0.4, outline_alpha=0.7):
+        from matplotlib.widgets import Slider
+
         conflicting_keys = ['f', 'c', 'r', 'z', 'a', 'p', 'x', 'd', '+', '-', '=']
         for param in plt.rcParams:
             if param.startswith('keymap.'):
@@ -986,7 +988,8 @@ class MaskEditor:
 
         if mask.ndim == 3:
             collapsed = np.zeros(mask.shape[1:], dtype=np.int32)
-            for idx in range(mask.shape[0]): collapsed[mask[idx] > 0] = idx + 1
+            for idx in range(mask.shape[0]):
+                collapsed[mask[idx] > 0] = idx + 1
             self.mask = ImageProcessor.separate_diagonal_pixels(collapsed)
         else:
             self.mask = ImageProcessor.separate_diagonal_pixels(mask.copy().astype(np.int32))
@@ -997,17 +1000,22 @@ class MaskEditor:
         self.image_dict = {}
         if image_dict and isinstance(image_dict, dict):
             for k, v in image_dict.items():
-                if v is not None: self.image_dict[k] = v
+                if v is not None:
+                    self.image_dict[k] = v
         if not self.image_dict:
-            if bf_img is not None: self.image_dict["Brightfield"] = bf_img
-            if fl_img is not None: self.image_dict["Fluorescence"] = fl_img
+            if bf_img is not None:
+                self.image_dict["Brightfield"] = bf_img
+            if fl_img is not None:
+                self.image_dict["Fluorescence"] = fl_img
 
         self.current_img_key = list(self.image_dict.keys())[0] if self.image_dict else "None"
 
         self.history, self.current_points = [], []
-        self.rect_width, self.alpha, self.outline_alpha = rect_width, alpha, outline_alpha
+        self.rect_width = int(max(2, round(rect_width)))
+        self.alpha, self.outline_alpha = alpha, outline_alpha
         self.press_pos, self.last_pos, self.press_button, self.is_dragging = None, None, None, False
         self.rect_patch = None
+        self.capsule_preview_patch = None
 
         self.fig, (self.ax_ref, self.ax) = plt.subplots(1, 2, figsize=(14, 8), sharex=True, sharey=True)
         self.fig.subplots_adjust(top=0.80, bottom=0.05, left=0.05, right=0.98, wspace=0.05)
@@ -1019,14 +1027,32 @@ class MaskEditor:
                 pass
 
         if len(self.image_dict) > 1:
-            self.ax_menu = self.fig.add_axes([0.35, 0.83, 0.30, 0.12], facecolor='#f0f0f0')
+            self.ax_menu = self.fig.add_axes([0.12, 0.83, 0.28, 0.11], facecolor='#f0f0f0')
             self.ax_menu.set_zorder(999)
             self.img_selector = RadioButtons(self.ax_menu, list(self.image_dict.keys()), active=0)
-            
             for lbl in self.img_selector.labels:
                 lbl.set_fontsize(9)
-                
             self.img_selector.on_clicked(self.on_switch_image)
+            slider_rect = [0.56, 0.865, 0.34, 0.035]
+        else:
+            slider_rect = [0.35, 0.865, 0.38, 0.035]
+
+        # Interactive slider for capsule cell diameter (width in pixels)
+        self.ax_width_slider = self.fig.add_axes(slider_rect, facecolor='#f0f0f0')
+        self.ax_width_slider.set_zorder(999)
+        max_slider_width = max(60, self.rect_width * 2)
+        self.width_slider = Slider(
+            ax=self.ax_width_slider,
+            label="Capsule Width (px) ",
+            valmin=2,
+            valmax=max_slider_width,
+            valinit=self.rect_width,
+            valstep=1,
+            valfmt="%d px"
+        )
+        self.width_slider.label.set_fontsize(9)
+        self.width_slider.valtext.set_fontsize(9)
+        self.width_slider.on_changed(self.on_width_slider_changed)
 
         self._redraw()
         self.fig.canvas.mpl_connect("button_press_event", self.on_press)
@@ -1052,6 +1078,42 @@ class MaskEditor:
         else:
             plt.show(block=True)
 
+    def on_width_slider_changed(self, val):
+        self.rect_width = int(max(2, round(val)))
+        self._refresh_line()
+        self._set_title()
+
+    def set_capsule_width(self, new_width):
+        clamped = int(np.clip(round(new_width), self.width_slider.valmin, self.width_slider.valmax))
+        if clamped != self.rect_width:
+            self.width_slider.set_val(clamped)
+        else:
+            self._refresh_line()
+            self._set_title()
+
+    @staticmethod
+    def _build_capsule_vertices(p1, p2, width):
+        p1 = np.asarray(p1, dtype=float)
+        p2 = np.asarray(p2, dtype=float)
+        radius = max(1.0, width / 2.0)
+        vec = p2 - p1
+        length = np.linalg.norm(vec)
+        if length < 1e-6:
+            angles = np.linspace(0, 2 * np.pi, 48, endpoint=False)
+            return np.column_stack([p1[0] + radius * np.cos(angles), p1[1] + radius * np.sin(angles)])
+
+        theta = np.arctan2(vec[1], vec[0])
+        arc_angles = np.linspace(-np.pi / 2, np.pi / 2, 24)
+        cap2 = np.column_stack([
+            p2[0] + radius * np.cos(theta + arc_angles),
+            p2[1] + radius * np.sin(theta + arc_angles)
+        ])
+        cap1 = np.column_stack([
+            p1[0] + radius * np.cos(theta + np.pi + arc_angles),
+            p1[1] + radius * np.sin(theta + np.pi + arc_angles)
+        ])
+        return np.vstack([cap2, cap1])
+
     def on_switch_image(self, label):
         self.current_img_key = label
         self._redraw()
@@ -1076,7 +1138,11 @@ class MaskEditor:
         self.ax.set_xticks([]); self.ax.set_yticks([])
 
     def _set_title(self):
-        self.fig.suptitle("Left-Drag: Lasso | Right-Drag: Delete Box | C: Cut | A: Add | P: Poly | F: Fit | R: Reject | Z: Undo | D: Done", fontsize=9, y=0.98)
+        self.fig.suptitle(
+            f"Left-Drag: Lasso | Right-Drag: Delete Box | C: Cut | A: Add | P: Poly | F: Fit | R: Reject | Z: Undo | +/-: Width ({self.rect_width} px) | D: Done",
+            fontsize=9,
+            y=0.98
+        )
         self.fig.canvas.draw_idle()
 
     def on_press(self, event):
@@ -1097,26 +1163,37 @@ class MaskEditor:
         if abs(x1 - x0) > 3 or abs(y1 - y0) > 3:
             if not self.is_dragging:
                 self.is_dragging = True
-                if self.press_button == 1: self.current_points = [self.press_pos, (x1, y1)]; self._refresh_line()
+                if self.press_button == 1:
+                    self.current_points = [self.press_pos, (x1, y1)]
+                    self._refresh_line()
             else:
-                if self.press_button == 1: self.current_points.append((x1, y1)); self._refresh_line()
-            
+                if self.press_button == 1:
+                    self.current_points.append((x1, y1))
+                    self._refresh_line()
+
             if self.press_button == 3:
                 xmin, xmax = min(x0, x1), max(x0, x1)
                 ymin, ymax = min(y0, y1), max(y0, y1)
-                if self.rect_patch is not None: self.rect_patch.remove()
-                self.rect_patch = patches.Rectangle((xmin, ymin), xmax - xmin, ymax - ymin, linewidth=1.5, edgecolor="red", facecolor="red", alpha=0.3, linestyle="--")
+                if self.rect_patch is not None:
+                    self.rect_patch.remove()
+                self.rect_patch = patches.Rectangle(
+                    (xmin, ymin), xmax - xmin, ymax - ymin,
+                    linewidth=1.5, edgecolor="red", facecolor="red", alpha=0.3, linestyle="--"
+                )
                 self.ax.add_patch(self.rect_patch)
                 self.fig.canvas.draw_idle()
 
     def on_release(self, event):
         if self.press_pos is None: return
-        if self.rect_patch is not None: self.rect_patch.remove(); self.rect_patch = None
+        if self.rect_patch is not None:
+            self.rect_patch.remove()
+            self.rect_patch = None
         release_x = event.xdata if event.xdata is not None else self.last_pos[0]
         release_y = event.ydata if event.ydata is not None else self.last_pos[1]
 
         if self.is_dragging:
-            if self.press_button == 1: self.add_polygon_contour()
+            if self.press_button == 1:
+                self.add_polygon_contour()
             elif self.press_button == 3:
                 x0, y0 = self.press_pos
                 x1, y1 = release_x, release_y
@@ -1127,7 +1204,8 @@ class MaskEditor:
                 labels_to_delete = set(np.unique(sub_region)) - {0}
                 if labels_to_delete:
                     self._save_history()
-                    for label_id in labels_to_delete: self.mask[self.mask == label_id] = 0
+                    for label_id in labels_to_delete:
+                        self.mask[self.mask == label_id] = 0
                     self.mask = ImageProcessor.separate_diagonal_pixels(self.mask)
                     self._redraw()
         elif not self.is_dragging and self.press_button == 1:
@@ -1140,6 +1218,10 @@ class MaskEditor:
         self._draw_base()
         self.line_artist, = self.ax.plot([], [], "w-", linewidth=1.5)
         self.point_artist, = self.ax.plot([], [], "wo", markersize=4)
+        self.capsule_preview_patch = patches.Polygon(
+            [[0, 0]], closed=True, fill=False, edgecolor="cyan", linestyle="--", linewidth=1.5, visible=False
+        )
+        self.ax.add_patch(self.capsule_preview_patch)
         self._refresh_line()
         self._set_title()
 
@@ -1147,6 +1229,15 @@ class MaskEditor:
         xs, ys = zip(*self.current_points) if self.current_points else ([], [])
         self.line_artist.set_data(xs, ys)
         self.point_artist.set_data(xs, ys)
+        if self.capsule_preview_patch is not None:
+            if len(self.current_points) == 2:
+                verts = self._build_capsule_vertices(
+                    self.current_points[0], self.current_points[1], self.rect_width
+                )
+                self.capsule_preview_patch.set_xy(verts)
+                self.capsule_preview_patch.set_visible(True)
+            else:
+                self.capsule_preview_patch.set_visible(False)
         self.fig.canvas.draw_idle()
 
     def on_key(self, event):
@@ -1157,13 +1248,14 @@ class MaskEditor:
         elif event.key == "r": self.reject_selected_masks()
         elif event.key == "z": self.undo()
         elif event.key == "x": self.current_points = []; self._refresh_line()
-        elif event.key in ["-", "_"]: self.rect_width = max(2, self.rect_width - 2); self._set_title()
-        elif event.key in ["+", "="]: self.rect_width += 2; self._set_title()
+        elif event.key in ["-", "_"]: self.set_capsule_width(self.rect_width - 1)
+        elif event.key in ["+", "="]: self.set_capsule_width(self.rect_width + 1)
         elif event.key == "d": plt.close(self.fig)
 
     def _save_history(self):
         self.history.append(self.mask.copy())
-        if len(self.history) > 15: self.history.pop(0)
+        if len(self.history) > 15:
+            self.history.pop(0)
 
     def commit_cut(self):
         if len(self.current_points) < 2: return
@@ -1188,12 +1280,13 @@ class MaskEditor:
                     self.mask[pieces == piece_id] = max_label
                 cuts_performed += 1
 
-        if cuts_performed > 0: 
+        if cuts_performed > 0:
             self.mask = ImageProcessor.separate_diagonal_pixels(self.mask)
             self.current_points = []
             self._redraw()
         else:
-            if self.history: self.history.pop()
+            if self.history:
+                self.history.pop()
 
     def add_new_mask(self):
         if len(self.current_points) == 2:
@@ -1210,7 +1303,8 @@ class MaskEditor:
             canvas = np.zeros(self.mask.shape, dtype=np.uint8)
             cv2.fillPoly(canvas, [pts], color=1)
             new_shape = canvas.astype(bool)
-        else: return
+        else:
+            return
 
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         forbidden_zone = cv2.dilate((self.mask > 0).astype(np.uint8), kernel, iterations=1)
@@ -1247,12 +1341,14 @@ class MaskEditor:
 
     def fit_and_add_cell_shape(self):
         if len(self.current_points) < 2: return
-        new_shape = ImageProcessor.fit_and_generate_cell_shape(self.current_points, self.mask.shape)
+        new_shape = ImageProcessor.fit_and_generate_cell_shape(
+            self.current_points, self.mask.shape, radius_hint=self.rect_width / 2.0
+        )
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         forbidden_zone = cv2.dilate((self.mask > 0).astype(np.uint8), kernel, iterations=1)
         new_region = new_shape & (forbidden_zone == 0)
         if not np.any(new_region): return
-            
+
         self._save_history()
         new_label = int(self.mask.max()) + 1
         self.mask[new_region] = new_label
@@ -1271,7 +1367,8 @@ class MaskEditor:
             r, c = int(round(pt[1])), int(round(pt[0]))
             if 0 <= r < h and 0 <= c < w:
                 lbl = self.mask[r, c]
-                if lbl != 0: labels_to_reject.add(lbl)
+                if lbl != 0:
+                    labels_to_reject.add(lbl)
         elif len(self.current_points) == 2:
             pts = np.round(np.array(self.current_points)).astype(np.int32)
             canvas = np.zeros(self.mask.shape, dtype=np.uint8)
@@ -1286,7 +1383,7 @@ class MaskEditor:
         if not labels_to_reject: return
 
         self._save_history()
-        for lbl in labels_to_reject: 
+        for lbl in labels_to_reject:
             self.mask[self.mask == lbl] = 0
         self.mask = ImageProcessor.separate_diagonal_pixels(self.mask)
         self.current_points = []

@@ -74,8 +74,16 @@ class SingleFieldInspectorTab(QWidget):
         ("Trajectory Intensity Traces", "LIVE_TRACES"),
         ("Stoichiometry Histogram", "LIVE_STOICH_HIST"),
         ("Spot Intensity vs Frame", "LIVE_SPOTS"),
+        ("Violin Plot per Field", "LIVE_VIOLIN_FIELDS"),
         ("All Live Field Plots (2x3 Grid)", "LIVE_ALL"),
         ("None (Disable Plotting)", "NONE"),
+    ]
+
+    VIOLIN_METRIC_CHOICES = [
+        ("Diffusion Coefficient (D)", "D"),
+        ("Log10(Diffusion Coefficient)", "LOG10_D"),
+        ("Stoichiometry (I_mean / iSingle)", "STOICH"),
+        ("Mean Track Intensity", "MEAN_INT"),
     ]
 
     def __init__(self, parent=None, root_dir=None):
@@ -124,11 +132,20 @@ class SingleFieldInspectorTab(QWidget):
             self._on_sidebar_plot_selector_changed
         )
 
+        self.combo_violin_metric_sidebar = _NoScrollComboBox()
+        self.combo_violin_metric_sidebar.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        for label, code in self.VIOLIN_METRIC_CHOICES:
+            self.combo_violin_metric_sidebar.addItem(label, userData=code)
+        self.combo_violin_metric_sidebar.currentIndexChanged.connect(
+            self._on_sidebar_violin_metric_changed
+        )
+
         self.chk_overlay_field_tracks = QCheckBox("Overlay Trajectories on Microscopy Images")
         self.chk_overlay_field_tracks.setChecked(True)
         self.chk_overlay_field_tracks.stateChanged.connect(self.plot)
 
         layout.addRow("Plot to Produce:", self.combo_plot_selector_sidebar)
+        layout.addRow("Violin Metric:", self.combo_violin_metric_sidebar)
         layout.addRow(self.chk_overlay_field_tracks)
         self.options_group.setLayout(layout)
         self.options_group.setVisible(False)
@@ -140,7 +157,7 @@ class SingleFieldInspectorTab(QWidget):
         plot_container = QWidget()
         layout_field = QVBoxLayout(plot_container)
 
-        # Top bar with Plot Selector dropdown & Static Image File dropdown
+        # Top bar with Plot Selector dropdown & Static Image File / Violin Metric dropdown
         field_top_bar = QHBoxLayout()
         field_top_bar.setSpacing(8)
 
@@ -162,10 +179,23 @@ class SingleFieldInspectorTab(QWidget):
         self.combo_field_image.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.combo_field_image.currentIndexChanged.connect(self.plot)
 
+        self.lbl_violin_metric = QLabel("Violin Metric:")
+        self.lbl_violin_metric.setStyleSheet("font-weight: bold;")
+
+        self.combo_violin_metric = _NoScrollComboBox()
+        self.combo_violin_metric.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        for label, code in self.VIOLIN_METRIC_CHOICES:
+            self.combo_violin_metric.addItem(label, userData=code)
+        self.combo_violin_metric.currentIndexChanged.connect(
+            self._on_top_violin_metric_changed
+        )
+
         field_top_bar.addWidget(lbl_plot_sel)
         field_top_bar.addWidget(self.combo_plot_selector, 1)
         field_top_bar.addWidget(self.lbl_field_image)
         field_top_bar.addWidget(self.combo_field_image, 1)
+        field_top_bar.addWidget(self.lbl_violin_metric)
+        field_top_bar.addWidget(self.combo_violin_metric, 1)
 
         self.field_canvas = _MplCanvas(self)
         self.field_toolbar = NavigationToolbar(self.field_canvas, self)
@@ -173,6 +203,8 @@ class SingleFieldInspectorTab(QWidget):
         layout_field.addLayout(field_top_bar)
         layout_field.addWidget(self.field_toolbar)
         layout_field.addWidget(self.field_canvas)
+
+        self._update_image_selector_enabled_state()
 
         if self._is_embedded:
             root_layout.addWidget(plot_container)
@@ -300,15 +332,35 @@ class SingleFieldInspectorTab(QWidget):
         self._update_image_selector_enabled_state()
         self.plot()
 
+    def _on_top_violin_metric_changed(self, index):
+        self.combo_violin_metric_sidebar.blockSignals(True)
+        self.combo_violin_metric_sidebar.setCurrentIndex(index)
+        self.combo_violin_metric_sidebar.blockSignals(False)
+        self.plot()
+
+    def _on_sidebar_violin_metric_changed(self, index):
+        self.combo_violin_metric.blockSignals(True)
+        self.combo_violin_metric.setCurrentIndex(index)
+        self.combo_violin_metric.blockSignals(False)
+        self.plot()
+
     def _update_image_selector_enabled_state(self):
         mode = self.combo_plot_selector.currentData()
         is_image_mode = (mode == "IMAGE")
+        is_violin_mode = (mode == "LIVE_VIOLIN_FIELDS")
+
+        self.lbl_field_image.setVisible(not is_violin_mode)
+        self.combo_field_image.setVisible(not is_violin_mode)
         self.lbl_field_image.setEnabled(is_image_mode)
         self.combo_field_image.setEnabled(is_image_mode)
         self.chk_overlay_field_tracks.setEnabled(is_image_mode)
 
+        self.lbl_violin_metric.setVisible(is_violin_mode)
+        self.combo_violin_metric.setVisible(is_violin_mode)
+        self.combo_violin_metric_sidebar.setEnabled(is_violin_mode)
+
     def get_selected_plot_mode(self):
-        """Returns the active plot mode code (e.g. 'IMAGE', 'LIVE_DIFF', 'NONE', etc.)."""
+        """Returns the active plot mode code (e.g. 'IMAGE', 'LIVE_DIFF', 'LIVE_VIOLIN_FIELDS', 'NONE', etc.)."""
         return self.combo_plot_selector.currentData() or "IMAGE"
 
     # ------------------------------------------------------------------
@@ -455,6 +507,22 @@ class SingleFieldInspectorTab(QWidget):
 
         ctx = self._ctx()
         selected_field = ctx.field_selector.currentText() if hasattr(ctx, "field_selector") else ""
+        selected_chan = (
+            ctx.channel_selector.currentText()
+            if hasattr(ctx, "channel_selector") and ctx.channel_selector.isVisible()
+            else "Single Channel"
+        )
+
+        # Multi-field violin plot works for All Fields, Selected Fields, or Single Field
+        if plot_mode == "LIVE_VIOLIN_FIELDS":
+            fig.clf()
+            ax = fig.add_subplot(111)
+            self.field_canvas.axes = ax
+            summary_df = self._get_filtered_summary_df()
+            self._render_live_violin_per_field(ax, summary_df, selected_field, selected_chan)
+            fig.tight_layout()
+            self.field_canvas.draw()
+            return
 
         if not selected_field or selected_field in ("-- All Fields --", "-- Selected Fields --"):
             fig.clf()
@@ -468,12 +536,6 @@ class SingleFieldInspectorTab(QWidget):
             ax.grid(False)
             self.field_canvas.draw()
             return
-
-        selected_chan = (
-            ctx.channel_selector.currentText()
-            if hasattr(ctx, "channel_selector") and ctx.channel_selector.isVisible()
-            else "Single Channel"
-        )
 
         # Helper to lazily slice field summary & trajectories only when needed by the selected plot
         def get_field_data():
@@ -593,6 +655,137 @@ class SingleFieldInspectorTab(QWidget):
     # ------------------------------------------------------------------
     # LIVE PLOT RENDERING HELPERS
     # ------------------------------------------------------------------
+
+    def _render_live_violin_per_field(self, ax, summary_df, selected_field, chan_label):
+        """Renders per-field violin plots with track count N displayed beneath each field."""
+        ctx = self._ctx()
+        if summary_df.empty or 'field' not in summary_df.columns:
+            ax.text(
+                0.5, 0.5,
+                "No filtered trajectory data available for per-field violin plot.",
+                ha='center', va='center', transform=ax.transAxes, fontsize=10
+            )
+            ax.grid(False)
+            return
+
+        metric = self.combo_violin_metric.currentData() or "D"
+        remove_neg = ctx.chk_remove_neg.isChecked() if hasattr(ctx, "chk_remove_neg") else False
+        isingle_L = ctx.spin_isingle_L.value() if hasattr(ctx, "spin_isingle_L") else 10000.0
+        isingle_R = ctx.spin_isingle_R.value() if hasattr(ctx, "spin_isingle_R") else 10000.0
+
+        field_names = sorted(summary_df['field'].dropna().unique().tolist())
+        violin_data = []
+        valid_fields = []
+        track_counts = []
+
+        for field in field_names:
+            sub = summary_df[summary_df['field'] == field]
+            if metric == "D":
+                vals = pd.to_numeric(sub['D'], errors='coerce').dropna().values
+                if remove_neg:
+                    vals = vals[vals > 0]
+            elif metric == "LOG10_D":
+                vals = pd.to_numeric(sub['D'], errors='coerce').dropna().values
+                vals = vals[vals > 0]
+                vals = np.log10(vals)
+            elif metric == "STOICH":
+                if 'mean_intensity' not in sub.columns:
+                    continue
+                intens = pd.to_numeric(sub['mean_intensity'], errors='coerce')
+                if 'channel' in sub.columns:
+                    denom = np.where(sub['channel'].astype(str).str.contains("Right"), isingle_R, isingle_L)
+                else:
+                    denom = isingle_R if "Right" in chan_label else isingle_L
+                vals = (intens / denom).dropna().values
+            else:  # MEAN_INT
+                if 'mean_intensity' not in sub.columns:
+                    continue
+                vals = pd.to_numeric(sub['mean_intensity'], errors='coerce').dropna().values
+
+            vals = vals[np.isfinite(vals)]
+            if len(vals) == 0:
+                continue
+
+            valid_fields.append(str(field))
+            violin_data.append(vals)
+            track_counts.append(len(vals))
+
+        if not violin_data:
+            ax.text(
+                0.5, 0.5,
+                "No valid values match the active filter criteria.",
+                ha='center', va='center', transform=ax.transAxes, fontsize=10
+            )
+            ax.grid(False)
+            return
+
+        positions = np.arange(1, len(valid_fields) + 1)
+
+        # Matplotlib's violinplot requires >= 2 points with non-zero spread for KDE
+        kde_indices = [i for i, d in enumerate(violin_data) if len(d) >= 2 and np.ptp(d) > 0]
+        kde_pos = [positions[i] for i in kde_indices]
+        kde_data = [violin_data[i] for i in kde_indices]
+
+        highlight_active = (
+            len(valid_fields) > 1
+            and selected_field
+            and selected_field not in ("-- All Fields --", "-- Selected Fields --")
+        )
+
+        if kde_data:
+            parts = ax.violinplot(
+                kde_data,
+                positions=kde_pos,
+                widths=0.72,
+                showmeans=False,
+                showmedians=True,
+                showextrema=True,
+            )
+            for idx_in_kde, body in enumerate(parts['bodies']):
+                orig_idx = kde_indices[idx_in_kde]
+                is_selected = highlight_active and (valid_fields[orig_idx] == selected_field)
+                body.set_facecolor('#d95f02' if is_selected else '#008080')
+                body.set_edgecolor('#7a3200' if is_selected else '#004D4D')
+                body.set_alpha(0.65 if is_selected else 0.55)
+            for key in ('cmedians', 'cbars', 'cmins', 'cmaxes'):
+                if key in parts:
+                    parts[key].set_color('#1a1a1a')
+                    parts[key].set_linewidth(1.2)
+
+        # Fallback for N=1 or zero-variance fields so they are never silently dropped
+        for i, (p, d) in enumerate(zip(positions, violin_data)):
+            if i not in kde_indices:
+                is_selected = highlight_active and (valid_fields[i] == selected_field)
+                color = '#d95f02' if is_selected else '#008080'
+                ax.scatter([p] * len(d), d, color=color, edgecolor='#1a1a1a', s=32, zorder=3)
+                med = float(np.median(d))
+                ax.plot([p - 0.18, p + 0.18], [med, med], color='#1a1a1a', linewidth=1.6, zorder=4)
+
+        # Display field name and N track count directly underneath each violin
+        x_labels = [f"{name}\n(N={n})" for name, n in zip(valid_fields, track_counts)]
+        ax.set_xticks(positions)
+        rotation = 35 if len(valid_fields) > 6 else 0
+        ha = 'right' if rotation else 'center'
+        ax.set_xticklabels(x_labels, rotation=rotation, ha=ha, fontsize=8)
+
+        ylabel_map = {
+            "D": r"Diffusion Coefficient $D$ $[\mu\mathrm{m}^2/\mathrm{s}]$",
+            "LOG10_D": r"$\log_{10}(D\ [\mu\mathrm{m}^2/\mathrm{s}])$",
+            "STOICH": r"Stoichiometry ($I_{\mathrm{mean}} / I_{\mathrm{single}}$)",
+            "MEAN_INT": "Mean Track Intensity (a.u.)",
+        }
+        title_map = {
+            "D": "Diffusion Coefficient per Field",
+            "LOG10_D": "Log10(Diffusion Coefficient) per Field",
+            "STOICH": "Stoichiometry per Field",
+            "MEAN_INT": "Mean Track Intensity per Field",
+        }
+        ax.set_ylabel(ylabel_map[metric], fontsize=10)
+        ax.set_title(
+            f"{title_map[metric]} [{chan_label}] — {len(valid_fields)} Fields, Total N={sum(track_counts)}",
+            fontsize=10
+        )
+        ax.grid(True, axis='y', alpha=0.3)
 
     def _render_live_diff_coeff(self, ax, field_summary, field_name, chan_label):
         ctx = self._ctx()

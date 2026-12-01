@@ -252,7 +252,9 @@ class ResultsViewerTab(QWidget):
         ("Trajectory Mean Intensity Histogram", "traj_hist"),
         ("Log10(Spot Intensity) vs Frame Number", "scatter"),
         ("Field iSingle Peaks Boxplot", "boxplot"),
-        ("All Intensity Plots (2x2 Grid)", "all"),
+        ("Spot Precision Histogram", "spot_precision_hist"),
+        ("Track Length Histogram", "track_length_hist"),
+        ("All Intensity / Track QC Plots", "all"),
         ("None (Disable Plotting)", "none"),
     ]
 
@@ -950,27 +952,46 @@ class ResultsViewerTab(QWidget):
         intensity_plot_layout = QFormLayout()
         intensity_plot_layout.setVerticalSpacing(6)
 
+        # Plot selector
         self.combo_intensity_dist = NoScrollComboBox()
         for label, code in self.INTENSITY_PLOT_CHOICES:
             self.combo_intensity_dist.addItem(label, userData=code)
 
+        # Dedicated histogram bin control for the Intensity tab.
+        # This is intentionally independent of self.spin_bins, which belongs
+        # to the Diffusion Coefficient Histogram tab.
+        self.spin_intensity_bins = NoScrollSpinBox()
+        self.spin_intensity_bins.setRange(5, 500)
+        self.spin_intensity_bins.setValue(35)
+        self.spin_intensity_bins.setSingleStep(5)
+        self.spin_intensity_bins.setToolTip(
+            "Number of bins used for histograms in the Intensity Distribution tab, "
+            "including intensity, spot precision and track length histograms."
+        )
+
+        # Intensity KDE settings
         self.chk_intensity_kde = QCheckBox("Fit KDE & Detect Peak (iSingle)")
         self.chk_intensity_kde.setChecked(False)
 
+        # Individual log axis controls
         self.chk_log_x_intensity = QCheckBox("Log X Axis")
         self.chk_log_x_intensity.setChecked(False)
 
         self.chk_log_y_intensity = QCheckBox("Log Y Axis")
         self.chk_log_y_intensity.setChecked(False)
 
+        # Frame cutoff
         self.spin_frame_cutoff = NoScrollSpinBox()
         self.spin_frame_cutoff.setRange(0, 1000000)
         self.spin_frame_cutoff.setValue(0)
         self.spin_frame_cutoff.setSuffix(" frames")
 
-        self.chk_apply_frame_cutoff = QCheckBox("Filter Spot Plot by Frame Cutoff (Frame ≥ N)")
+        self.chk_apply_frame_cutoff = QCheckBox(
+            "Filter Spot Plot by Frame Cutoff (Frame ≥ N)"
+        )
         self.chk_apply_frame_cutoff.setChecked(False)
 
+        # Automatic iSingle cutoff percentage
         self.spin_isingle_fraction = NoScrollDoubleSpinBox()
         self.spin_isingle_fraction.setDecimals(1)
         self.spin_isingle_fraction.setRange(0.0, 100.0)
@@ -978,26 +999,102 @@ class ResultsViewerTab(QWidget):
         self.spin_isingle_fraction.setSingleStep(5.0)
         self.spin_isingle_fraction.setSuffix(" %")
 
-        self.btn_recalc_isingle = QPushButton("Calculate iSingle from Spot KDE")
-        self.btn_recalc_isingle.setStyleSheet("font-weight: bold; background-color: #008080; color: white; padding: 6px;")
-        self.btn_recalc_isingle.clicked.connect(self.recalculate_isingle_from_spots)
+        # Select whether iSingle KDE is calculated from individual spots
+        # or trajectory-mean intensities
+        self.chk_use_traj_mean_isingle = QCheckBox(
+            "Use Average Trajectory Intensity for iSingle KDE"
+        )
+        self.chk_use_traj_mean_isingle.setChecked(False)
+        self.chk_use_traj_mean_isingle.setToolTip(
+            "Unchecked (default): fit KDE to individual spot intensities.\n"
+            "Checked: fit KDE to per-trajectory mean intensities."
+        )
 
-        self.btn_calc_pystachio_isingle = QPushButton("Calculate iSingle from PySTACHIO .dat Files")
-        self.btn_calc_pystachio_isingle.setStyleSheet("font-weight: bold; background-color: #2e6da4; color: white; padding: 6px;")
-        self.btn_calc_pystachio_isingle.clicked.connect(self.recalculate_isingle_from_pystachio_dat)
+        # Recalculate iSingle from the loaded trajectory data
+        self.btn_recalc_isingle = QPushButton(
+            "Calculate iSingle from Spot KDE"
+        )
+        self.btn_recalc_isingle.setStyleSheet(
+            "font-weight: bold; "
+            "background-color: #008080; "
+            "color: white; "
+            "padding: 6px;"
+        )
+        self.btn_recalc_isingle.clicked.connect(
+            self.recalculate_isingle_from_spots
+        )
 
-        intensity_plot_layout.addRow("Plot Selector:", self.combo_intensity_dist)
-        intensity_plot_layout.addRow(self.chk_intensity_kde)
-        intensity_plot_layout.addRow(self.chk_log_x_intensity)
-        intensity_plot_layout.addRow(self.chk_log_y_intensity)
-        intensity_plot_layout.addRow("Frame Cutoff (N):", self.spin_frame_cutoff)
-        intensity_plot_layout.addRow(self.chk_apply_frame_cutoff)
-        intensity_plot_layout.addRow("Auto Cutoff (% Frame):", self.spin_isingle_fraction)
-        intensity_plot_layout.addRow(self.btn_recalc_isingle)
-        intensity_plot_layout.addRow(self.btn_calc_pystachio_isingle)
-        self.intensity_plot_group.setLayout(intensity_plot_layout)
-        sidebar_layout.addWidget(self.intensity_plot_group)
+        self.chk_use_traj_mean_isingle.toggled.connect(
+            lambda checked: self.btn_recalc_isingle.setText(
+                "Calculate iSingle from Traj Mean KDE"
+                if checked
+                else "Calculate iSingle from Spot KDE"
+            )
+        )
+
+        # Recalculate iSingle from PySTACHIO output .dat files
+        self.btn_calc_pystachio_isingle = QPushButton(
+            "Calculate iSingle from PySTACHIO .dat Files"
+        )
+        self.btn_calc_pystachio_isingle.setStyleSheet(
+            "font-weight: bold; "
+            "background-color: #2e6da4; "
+            "color: white; "
+            "padding: 6px;"
+        )
+        self.btn_calc_pystachio_isingle.clicked.connect(
+            self.recalculate_isingle_from_pystachio_dat
+        )
+
+        # Add widgets to Intensity Plot Settings panel
+        intensity_plot_layout.addRow(
+            "Plot Selector:",
+            self.combo_intensity_dist
+        )
+        intensity_plot_layout.addRow(
+            "Histogram Bins:",
+            self.spin_intensity_bins
+        )
+        intensity_plot_layout.addRow(
+            self.chk_intensity_kde
+        )
+        intensity_plot_layout.addRow(
+            self.chk_log_x_intensity
+        )
+        intensity_plot_layout.addRow(
+            self.chk_log_y_intensity
+        )
+        intensity_plot_layout.addRow(
+            "Frame Cutoff (N):",
+            self.spin_frame_cutoff
+        )
+        intensity_plot_layout.addRow(
+            self.chk_apply_frame_cutoff
+        )
+        intensity_plot_layout.addRow(
+            "Auto Cutoff (% Frame):",
+            self.spin_isingle_fraction
+        )
+        intensity_plot_layout.addRow(
+            self.chk_use_traj_mean_isingle
+        )
+        intensity_plot_layout.addRow(
+            self.btn_recalc_isingle
+        )
+        intensity_plot_layout.addRow(
+            self.btn_calc_pystachio_isingle
+        )
+
+        self.intensity_plot_group.setLayout(
+            intensity_plot_layout
+        )
+
+        sidebar_layout.addWidget(
+            self.intensity_plot_group
+        )
+
         self.intensity_plot_group.setVisible(False)
+
 
         # 10. MSD VS TIME LAG SETTINGS (SHOWN ONLY ON MSD TAB)
         self.msd_options_group = QGroupBox("MSD vs Time Lag Options")
@@ -1092,17 +1189,46 @@ class ResultsViewerTab(QWidget):
         self.spin_isingle_R.valueChanged.connect(self.on_intensity_filter_changed)
 
         # Synchronized Cutoff Signal Connections
-        self.spin_isingle_fraction.valueChanged.connect(self.on_isingle_fraction_changed)
-        self.spin_frame_cutoff.valueChanged.connect(self.on_frame_cutoff_changed)
+        self.spin_isingle_fraction.valueChanged.connect(
+            self.on_isingle_fraction_changed
+        )
 
-        self.combo_intensity_dist.currentIndexChanged.connect(self._on_sidebar_intensity_plot_changed)
-        self.chk_intensity_kde.stateChanged.connect(self.refresh_all_plots)
-        self.chk_log_x_intensity.stateChanged.connect(self.refresh_all_plots)
-        self.chk_log_y_intensity.stateChanged.connect(self.refresh_all_plots)
-        self.chk_apply_frame_cutoff.stateChanged.connect(self.refresh_all_plots)
+        self.spin_frame_cutoff.valueChanged.connect(
+            self.on_frame_cutoff_changed
+        )
+
+        # Keep top and sidebar Intensity plot selectors synchronized
+        self.combo_intensity_dist.currentIndexChanged.connect(
+            self._on_sidebar_intensity_plot_changed
+        )
+
+        # Intensity-tab histogram bin control.
+        # Any change immediately redraws the currently visible plot.
+        self.spin_intensity_bins.valueChanged.connect(
+            self.refresh_all_plots
+        )
+
+        # Intensity plot controls
+        self.chk_intensity_kde.stateChanged.connect(
+            self.refresh_all_plots
+        )
+
+        self.chk_log_x_intensity.stateChanged.connect(
+            self.refresh_all_plots
+        )
+
+        self.chk_log_y_intensity.stateChanged.connect(
+            self.refresh_all_plots
+        )
+
+        self.chk_apply_frame_cutoff.stateChanged.connect(
+            self.refresh_all_plots
+        )
 
         # Enforce strong focus policy so widgets only receive input when clicked
-        for widget in sidebar.findChildren((NoScrollSpinBox, NoScrollDoubleSpinBox, NoScrollComboBox)):
+        for widget in sidebar.findChildren(
+            (NoScrollSpinBox, NoScrollDoubleSpinBox, NoScrollComboBox)
+        ):
             widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         # 11. Summary Info Panel
@@ -1311,8 +1437,9 @@ class ResultsViewerTab(QWidget):
 # ================= ISINGLE RECALCULATION & KDE PEAK DETECTION ROUTINES =================
 
     def recalculate_isingle_from_spots(self):
-        """Reruns KDE fitting on spot intensity distributions independently for L and R channels
-        to calculate single fluorophore intensity (iSingle) from the peak location.
+        """Reruns KDE fitting on spot intensity distributions (or trajectory mean intensities
+        if checked) independently for L and R channels to calculate single fluorophore
+        intensity (iSingle) from the peak location.
         """
         if self.trajectories_df.empty:
             QMessageBox.warning(self, "No Data", "No trajectory data available to calculate iSingle.")
@@ -1350,6 +1477,9 @@ class ResultsViewerTab(QWidget):
             return
 
         cutoff_frame = self.spin_frame_cutoff.value()
+        use_traj_mean = self.chk_use_traj_mean_isingle.isChecked()
+        mode_label = "Trajectory Mean KDE" if use_traj_mean else "Spot KDE"
+        unit_label = "trajectories" if use_traj_mean else "spots"
 
         # Auto-check frame cutoff box so plot KDE matches iSingle calculation subset
         self.chk_apply_frame_cutoff.blockSignals(True)
@@ -1371,7 +1501,16 @@ class ResultsViewerTab(QWidget):
             else:
                 chan_df = cutoff_df
 
-            intensities = chan_df[intensity_col].dropna().values
+            if use_traj_mean:
+                intensities = (
+                    chan_df.groupby('global_track_id')[intensity_col]
+                    .mean()
+                    .dropna()
+                    .values
+                )
+            else:
+                intensities = chan_df[intensity_col].dropna().values
+
             intensities = intensities[intensities > 1]
 
             if len(intensities) >= 10:
@@ -1387,7 +1526,7 @@ class ResultsViewerTab(QWidget):
         if not calculated_peaks:
             QMessageBox.warning(
                 self, "Insufficient Data",
-                f"Need at least 10 spot intensities on or after frame {cutoff_frame}."
+                f"Need at least 10 {unit_label} on or after frame {cutoff_frame}."
             )
             return
 
@@ -1399,19 +1538,19 @@ class ResultsViewerTab(QWidget):
             self.spin_isingle_L.setValue(peak_L)
             self.spin_isingle_L.blockSignals(False)
             label_L = "iSingle (L)" if has_multi else "iSingle"
-            info_lines.append(f"• <b>{label_L}:</b> {peak_L:.1f} a.u. (KDE Peak, n={n_L} spots)")
+            info_lines.append(f"• <b>{label_L}:</b> {peak_L:.1f} a.u. (KDE Peak, n={n_L} {unit_label})")
 
         if "Right Channel (R)" in calculated_peaks and has_multi:
             peak_R, n_R = calculated_peaks["Right Channel (R)"]
             self.spin_isingle_R.blockSignals(True)
             self.spin_isingle_R.setValue(peak_R)
             self.spin_isingle_R.blockSignals(False)
-            info_lines.append(f"• <b>iSingle (R):</b> {peak_R:.1f} a.u. (KDE Peak, n={n_R} spots)")
+            info_lines.append(f"• <b>iSingle (R):</b> {peak_R:.1f} a.u. (KDE Peak, n={n_R} {unit_label})")
 
         QMessageBox.information(
             self,
             "KDE iSingle Peak Recalculation Successful",
-            f"Calculated iSingle Peaks from Spot KDE Fit (Frame Cutoff ≥ {cutoff_frame}):<br>" + "<br>".join(info_lines)
+            f"Calculated iSingle Peaks from {mode_label} Fit (Frame Cutoff ≥ {cutoff_frame}):<br>" + "<br>".join(info_lines)
         )
         self.clear_fits()
         self.refresh_all_plots()
@@ -3948,104 +4087,307 @@ class ResultsViewerTab(QWidget):
         # Fast exit if plotting is disabled via dropdown selector
         if mode == "none":
             ax = fig.add_subplot(1, 1, 1)
+
             ax.text(
-                0.5, 0.5,
+                0.5,
+                0.5,
                 "Intensity Distribution plotting is paused ('None' selected).\n"
                 "Choose a plot from the Plot Selector dropdown above to render.",
-                ha='center', va='center', transform=ax.transAxes, fontsize=10, color='#555'
+                ha='center',
+                va='center',
+                transform=ax.transAxes,
+                fontsize=10,
+                color='#555'
             )
+
             ax.set_xticks([])
             ax.set_yticks([])
+
             for spine in ax.spines.values():
                 spine.set_visible(False)
+
             self.stoich_canvas.draw()
             return
 
         use_log_x = self.chk_log_x_intensity.isChecked()
         use_log_y = self.chk_log_y_intensity.isChecked()
+
         has_isingle_data = bool(self.field_isingle_data)
         fit_kde = self.chk_intensity_kde.isChecked()
 
+        apply_cutoff = (
+            self.chk_apply_frame_cutoff.isChecked()
+            and self.spin_frame_cutoff.value() > 0
+        )
+
+        # Dedicated histogram bin count for this tab.
+        # This is deliberately NOT self.spin_bins, which belongs to
+        # the Diffusion Coefficient Histogram.
+        bins_count = self.spin_intensity_bins.value()
+
         def _kde_bin_width(x_vals, bin_edges):
-            if isinstance(bin_edges, np.ndarray) and len(bin_edges) > 1:
+            if (
+                isinstance(bin_edges, np.ndarray)
+                and len(bin_edges) > 1
+            ):
                 if use_log_x and bin_edges[0] > 0:
                     ratio = bin_edges[1] / bin_edges[0]
-                    return x_vals * (np.sqrt(ratio) - 1.0 / np.sqrt(ratio))
+
+                    return x_vals * (
+                        np.sqrt(ratio)
+                        - 1.0 / np.sqrt(ratio)
+                    )
+
                 return np.mean(np.diff(bin_edges))
+
             return 1.0
 
-        # Build axes layout based on drop-down plot selector
-        if mode in ("spot_hist", "traj_hist", "scatter", "boxplot"):
-            axes_list = [fig.add_subplot(1, 1, 1)]
-            plot_modes = [mode]
-        else:  # "all" -> All Intensity Plots (2x2 Grid)
+        # -------------------------------------------------------------
+        # Build plot layout
+        # -------------------------------------------------------------
+        #
+        # Individual selections produce one full-size plot.
+        #
+        # "all" produces:
+        #
+        #   Spot intensity       Trajectory intensity    Scatter
+        #   iSingle boxplot      Spot precision          Track length
+        #
+        # The iSingle boxplot is omitted if no iSingle .dat files exist.
+        # -------------------------------------------------------------
+
+        single_plot_modes = (
+            "spot_hist",
+            "traj_hist",
+            "scatter",
+            "boxplot",
+            "spot_precision_hist",
+            "track_length_hist",
+        )
+
+        if mode in single_plot_modes:
+
+            axes_list = [
+                fig.add_subplot(1, 1, 1)
+            ]
+
+            plot_modes = [
+                mode
+            ]
+
+        else:
+
+            plot_modes = [
+                "spot_hist",
+                "traj_hist",
+                "scatter",
+            ]
+
             if has_isingle_data:
-                axes_list = [fig.add_subplot(2, 2, 1), fig.add_subplot(2, 2, 2), fig.add_subplot(2, 2, 3), fig.add_subplot(2, 2, 4)]
-                plot_modes = ["spot_hist", "traj_hist", "scatter", "boxplot"]
-            else:
-                axes_list = [fig.add_subplot(1, 3, 1), fig.add_subplot(1, 3, 2), fig.add_subplot(1, 3, 3)]
-                plot_modes = ["spot_hist", "traj_hist", "scatter"]
+                plot_modes.append(
+                    "boxplot"
+                )
+
+            plot_modes.extend([
+                "spot_precision_hist",
+                "track_length_hist",
+            ])
+
+            n_plots = len(plot_modes)
+
+            # Up to six plots -> sensible 2 x 3 layout
+            ncols = 3
+            nrows = int(
+                np.ceil(n_plots / ncols)
+            )
+
+            axes_list = [
+                fig.add_subplot(
+                    nrows,
+                    ncols,
+                    index + 1
+                )
+                for index in range(n_plots)
+            ]
 
         for ax in axes_list:
             ax.grid(False)
 
+        # -------------------------------------------------------------
+        # No trajectory data
+        # -------------------------------------------------------------
+
         if self.trajectories_df.empty:
+
             for ax in axes_list:
-                ax.text(0.5, 0.5, "No data loaded", ha='center', va='center', transform=ax.transAxes)
+                ax.text(
+                    0.5,
+                    0.5,
+                    "No data loaded",
+                    ha='center',
+                    va='center',
+                    transform=ax.transAxes
+                )
+
                 ax.grid(False)
+
             fig.tight_layout()
             self.stoich_canvas.draw()
             return
 
-        selected_chan = self.channel_selector.currentText() if self.channel_selector.isVisible() else "Single Channel"
-        selected_chan_lbl = selected_chan
-        bins_count = self.spin_bins.value()
+        # -------------------------------------------------------------
+        # Active channel
+        # -------------------------------------------------------------
 
-        # Lazily slice spot-level DataFrame ONLY when a spot-level plot is actually produced
-        needs_spots = any(m in ("spot_hist", "scatter") for m in plot_modes)
+        selected_chan = (
+            self.channel_selector.currentText()
+            if self.channel_selector.isVisible()
+            else "Single Channel"
+        )
+
+        selected_chan_lbl = selected_chan
+
+        # -------------------------------------------------------------
+        # Lazily obtain spot-level data.
+        #
+        # Spot-level data are only required for:
+        #   - spot histogram
+        #   - intensity/frame scatter
+        #   - trajectory intensity histogram when frame cutoff is applied
+        #
+        # The new precision and track-length histograms use summary_df
+        # directly. This is important because summary_df already contains
+        # the trajectories surviving the Track Filtering controls.
+        # -------------------------------------------------------------
+
+        needs_spots = (
+            any(
+                m in ("spot_hist", "scatter")
+                for m in plot_modes
+            )
+            or (
+                "traj_hist" in plot_modes
+                and apply_cutoff
+            )
+        )
+
         spots_df_filter = pd.DataFrame()
         intensity_col = None
 
         if needs_spots:
-            selected_sample = self.sample_selector.currentText()
-            if selected_sample == "All Samples Combined" or not selected_sample:
-                spots_df = self.trajectories_df
-            else:
-                spots_df = self.trajectories_df[self.trajectories_df['sample'] == selected_sample]
 
+            selected_sample = (
+                self.sample_selector.currentText()
+            )
+
+            if (
+                selected_sample == "All Samples Combined"
+                or not selected_sample
+            ):
+
+                spots_df = self.trajectories_df
+
+            else:
+
+                spots_df = self.trajectories_df[
+                    self.trajectories_df['sample']
+                    == selected_sample
+                ]
+
+            # Apply whole-trajectory frame bounds
             min_start = self.spin_start_frame.value()
             max_end = self.spin_end_frame.value()
-            if min_start > 0 or max_end < self.get_max_dataset_frame():
-                track_bounds = spots_df.groupby('global_track_id')['frame'].agg(['min', 'max'])
+
+            if (
+                min_start > 0
+                or max_end < self.get_max_dataset_frame()
+            ):
+
+                track_bounds = (
+                    spots_df
+                    .groupby('global_track_id')['frame']
+                    .agg(['min', 'max'])
+                )
+
                 valid_ids = track_bounds[
-                    (track_bounds['min'] >= min_start) & (track_bounds['max'] <= max_end)
+                    (track_bounds['min'] >= min_start)
+                    &
+                    (track_bounds['max'] <= max_end)
                 ].index
-                spots_df = spots_df[spots_df['global_track_id'].isin(valid_ids)]
 
-            spots_df = self.filter_df_by_field(spots_df)
+                spots_df = spots_df[
+                    spots_df['global_track_id'].isin(
+                        valid_ids
+                    )
+                ]
 
-            intensity_col = 'integrated_intensity' if 'integrated_intensity' in spots_df.columns else (
-                'intensity' if 'intensity' in spots_df.columns else (
-                    'spot_intensity' if 'spot_intensity' in spots_df.columns else None
+            # Apply field selection
+            spots_df = self.filter_df_by_field(
+                spots_df
+            )
+
+            # Locate the appropriate intensity column
+            intensity_col = (
+                'integrated_intensity'
+                if 'integrated_intensity' in spots_df.columns
+                else (
+                    'intensity'
+                    if 'intensity' in spots_df.columns
+                    else (
+                        'spot_intensity'
+                        if 'spot_intensity' in spots_df.columns
+                        else None
+                    )
                 )
             )
 
-            if self.chk_apply_frame_cutoff.isChecked() and self.spin_frame_cutoff.value() > 0:
-                cutoff = self.spin_frame_cutoff.value()
-                spots_df = spots_df[spots_df['frame'] >= cutoff]
+            # Optional Intensity-tab frame cutoff
+            if apply_cutoff:
 
+                cutoff = (
+                    self.spin_frame_cutoff.value()
+                )
+
+                spots_df = spots_df[
+                    spots_df['frame'] >= cutoff
+                ]
+
+            # Apply channel selection
             if selected_chan == "Left Channel (L)":
-                spots_df_filter = spots_df[spots_df['channel'] == "Left Channel (L)"]
+
+                spots_df_filter = spots_df[
+                    spots_df['channel']
+                    == "Left Channel (L)"
+                ]
+
             elif selected_chan == "Right Channel (R)":
-                spots_df_filter = spots_df[spots_df['channel'] == "Right Channel (R)"]
+
+                spots_df_filter = spots_df[
+                    spots_df['channel']
+                    == "Right Channel (R)"
+                ]
+
             else:
+
                 spots_df_filter = spots_df
 
-        for current_mode, ax in zip(plot_modes, axes_list):
+        # -------------------------------------------------------------
+        # Plot each requested panel
+        # -------------------------------------------------------------
+
+        for current_mode, ax in zip(
+            plot_modes,
+            axes_list
+        ):
+
             ax.grid(False)
 
-            if use_log_x and current_mode != "boxplot":
+            if (
+                use_log_x
+                and current_mode != "boxplot"
+            ):
                 ax.set_xscale('log')
+
             if use_log_y:
                 ax.set_yscale('log')
 
@@ -4112,19 +4454,39 @@ class ResultsViewerTab(QWidget):
                     isingle_R = self.spin_isingle_R.value()
                     ax.axvline(isingle_R, color='#D81B60', linestyle='--', linewidth=1.5, label=f"iSingle R ({isingle_R:.1f})")
 
-                frame_txt = f" (Frame ≥ {self.spin_frame_cutoff.value()})" if self.chk_apply_frame_cutoff.isChecked() and self.spin_frame_cutoff.value() > 0 else ""
+                frame_txt = f" (Frame ≥ {self.spin_frame_cutoff.value()})" if apply_cutoff else ""
                 ax.set_title(f"Spot Intensity Histogram [{selected_chan_lbl}]{frame_txt}", fontsize=10)
                 ax.set_xlabel("Spot Intensity (a.u.)", fontsize=10)
                 ax.set_ylabel("Spot Count", fontsize=10)
                 ax.legend(loc='upper right', fontsize=8)
 
             elif current_mode == "traj_hist":
-                if summary_df.empty:
+                if apply_cutoff:
+                    if not intensity_col or spots_df_filter.empty:
+                        traj_plot_df = pd.DataFrame()
+                    elif 'channel' in spots_df_filter.columns:
+                        traj_plot_df = (
+                            spots_df_filter.groupby(['global_track_id', 'channel'], as_index=False)[intensity_col]
+                            .mean()
+                            .rename(columns={intensity_col: 'mean_intensity'})
+                        )
+                    else:
+                        traj_plot_df = (
+                            spots_df_filter.groupby('global_track_id', as_index=False)[intensity_col]
+                            .mean()
+                            .rename(columns={intensity_col: 'mean_intensity'})
+                        )
+                        traj_plot_df['channel'] = "Single Channel"
+                else:
+                    traj_plot_df = summary_df
+
+                if traj_plot_df.empty:
                     ax.text(0.5, 0.5, "No trajectory summary data", ha='center', va='center', transform=ax.transAxes)
                     continue
 
-                df_L = summary_df[summary_df['channel'] == "Left Channel (L)"]
-                df_R = summary_df[summary_df['channel'] == "Right Channel (R)"]
+                df_L = traj_plot_df[traj_plot_df['channel'] == "Left Channel (L)"]
+                df_R = traj_plot_df[traj_plot_df['channel'] == "Right Channel (R)"]
+                df_single = traj_plot_df[~traj_plot_df['channel'].isin(["Left Channel (L)", "Right Channel (R)"])]
 
                 if not df_L.empty:
                     vals_L = df_L['mean_intensity'].dropna().values
@@ -4138,7 +4500,8 @@ class ResultsViewerTab(QWidget):
                             x_grid = np.geomspace(vals_L.min(), vals_L.max(), 300) if use_log_x else np.linspace(vals_L.min(), vals_L.max(), 300)
                             kde = gaussian_kde(vals_L, bw_method=0.1)
                             pdf = kde(x_grid)
-                            ax.plot(x_grid, pdf * len(vals_L) * _kde_bin_width(x_grid, bins_tL), color='#004D4D', linewidth=2, label="Left KDE")
+                            peak_L = float(x_grid[np.argmax(pdf)])
+                            ax.plot(x_grid, pdf * len(vals_L) * _kde_bin_width(x_grid, bins_tL), color='#004D4D', linewidth=2, label=f"Left KDE Peak: {peak_L:.1f}")
 
                 if not df_R.empty:
                     vals_R = df_R['mean_intensity'].dropna().values
@@ -4151,7 +4514,22 @@ class ResultsViewerTab(QWidget):
                             x_grid = np.geomspace(vals_R.min(), vals_R.max(), 300) if use_log_x else np.linspace(vals_R.min(), vals_R.max(), 300)
                             kde = gaussian_kde(vals_R, bw_method=0.1)
                             pdf = kde(x_grid)
-                            ax.plot(x_grid, pdf * len(vals_R) * _kde_bin_width(x_grid, bins_tR), color='#880e4f', linewidth=2, label="Right KDE")
+                            peak_R = float(x_grid[np.argmax(pdf)])
+                            ax.plot(x_grid, pdf * len(vals_R) * _kde_bin_width(x_grid, bins_tR), color='#880e4f', linewidth=2, label=f"Right KDE Peak: {peak_R:.1f}")
+
+                if not df_single.empty and df_L.empty and df_R.empty:
+                    vals_s = df_single['mean_intensity'].dropna().values
+                    vals_s = vals_s[vals_s > 0]
+                    if len(vals_s) > 0:
+                        b = np.logspace(np.log10(vals_s.min()), np.log10(vals_s.max()), bins_count) if use_log_x else bins_count
+                        _, bins_tS, _ = ax.hist(vals_s, bins=b, color='#008080', alpha=0.45, label="Trajectory Mean Intensity", edgecolor='black', linewidth=0.5)
+
+                        if fit_kde and len(vals_s) > 1:
+                            x_grid = np.geomspace(vals_s.min(), vals_s.max(), 300) if use_log_x else np.linspace(vals_s.min(), vals_s.max(), 300)
+                            kde = gaussian_kde(vals_s, bw_method=0.1)
+                            pdf = kde(x_grid)
+                            peak_s = float(x_grid[np.argmax(pdf)])
+                            ax.plot(x_grid, pdf * len(vals_s) * _kde_bin_width(x_grid, bins_tS), color='#004D4D', linewidth=2, label=f"KDE Peak: {peak_s:.1f}")
 
                 if selected_chan != "Right Channel (R)":
                     isingle_L = self.spin_isingle_L.value()
@@ -4161,7 +4539,8 @@ class ResultsViewerTab(QWidget):
                     isingle_R = self.spin_isingle_R.value()
                     ax.axvline(isingle_R, color='#D81B60', linestyle='--', linewidth=1.5, label=f"iSingle R ({isingle_R:.1f})")
 
-                ax.set_title(f"Trajectory Mean Intensity Distribution [{selected_chan_lbl}]", fontsize=10)
+                frame_txt = f" (Frame ≥ {self.spin_frame_cutoff.value()})" if apply_cutoff else ""
+                ax.set_title(f"Trajectory Mean Intensity Distribution [{selected_chan_lbl}]{frame_txt}", fontsize=10)
                 ax.set_xlabel("Mean Integrated Intensity (a.u.)", fontsize=10)
                 ax.set_ylabel("Trajectory Count", fontsize=10)
                 ax.legend(loc='upper right', fontsize=8)
@@ -4208,43 +4587,481 @@ class ResultsViewerTab(QWidget):
                     ax.legend(loc='upper right', fontsize=8)
 
             elif current_mode == "boxplot":
+
                 if not has_isingle_data:
-                    ax.text(0.5, 0.5, "No scanned field iSingle .dat files found", ha='center', va='center', transform=ax.transAxes)
+                    ax.text(
+                        0.5,
+                        0.5,
+                        "No scanned field iSingle .dat files found",
+                        ha='center',
+                        va='center',
+                        transform=ax.transAxes
+                    )
                     continue
 
-                df_is = pd.DataFrame(self.field_isingle_data)
+                df_is = pd.DataFrame(
+                    self.field_isingle_data
+                )
 
                 if self.channel_selector.isVisible():
+
                     if selected_chan == "Left Channel (L)":
-                        df_is = df_is[df_is['channel'] == "Left Channel (L)"]
+                        df_is = df_is[
+                            df_is['channel']
+                            == "Left Channel (L)"
+                        ]
+
                     elif selected_chan == "Right Channel (R)":
-                        df_is = df_is[df_is['channel'] == "Right Channel (R)"]
+                        df_is = df_is[
+                            df_is['channel']
+                            == "Right Channel (R)"
+                        ]
 
                 if not df_is.empty:
-                    channels = df_is['channel'].unique()
-                    data_by_chan = [df_is[df_is['channel'] == ch]['i_single'].values for ch in channels]
 
-                    bp = ax.boxplot(data_by_chan, tick_labels=channels, patch_artist=True, widths=0.35)
+                    channels = (
+                        df_is['channel']
+                        .unique()
+                    )
 
-                    palette = ['#008080', '#D81B60', '#4A90E2']
-                    for patch, color in zip(bp['boxes'], palette[:len(channels)]):
+                    data_by_chan = [
+                        df_is[
+                            df_is['channel'] == ch
+                        ]['i_single'].values
+                        for ch in channels
+                    ]
+
+                    bp = ax.boxplot(
+                        data_by_chan,
+                        tick_labels=channels,
+                        patch_artist=True,
+                        widths=0.35
+                    )
+
+                    palette = [
+                        '#008080',
+                        '#D81B60',
+                        '#4A90E2'
+                    ]
+
+                    for patch, color in zip(
+                        bp['boxes'],
+                        palette[:len(channels)]
+                    ):
                         patch.set_facecolor(color)
                         patch.set_alpha(0.5)
 
-                    for idx_c, (ch, vals) in enumerate(zip(channels, data_by_chan), 1):
-                        jitter = np.random.normal(0, 0.04, size=len(vals))
-                        ax.scatter(np.full_like(vals, idx_c) + jitter, vals, color='black', alpha=0.7, zorder=3, s=22)
+                    for idx_c, (ch, vals) in enumerate(
+                        zip(channels, data_by_chan),
+                        1
+                    ):
 
-                    overall_mean = df_is['i_single'].mean()
-                    ax.axhline(overall_mean, color='darkgreen', linestyle='--', linewidth=1.5, label=f"Mean iSingle: {overall_mean:.1f} a.u.")
+                        jitter = np.random.normal(
+                            0,
+                            0.04,
+                            size=len(vals)
+                        )
 
-                    ax.set_title(f"Field iSingle Peaks (n={len(df_is)} fields/files)", fontsize=10)
-                    ax.set_ylabel("Single Fluorophore Intensity (a.u.)", fontsize=10)
-                    ax.legend(loc='upper right', fontsize=8)
+                        ax.scatter(
+                            np.full_like(
+                                vals,
+                                idx_c
+                            ) + jitter,
+                            vals,
+                            color='black',
+                            alpha=0.7,
+                            zorder=3,
+                            s=22
+                        )
+
+                    overall_mean = (
+                        df_is['i_single'].mean()
+                    )
+
+                    ax.axhline(
+                        overall_mean,
+                        color='darkgreen',
+                        linestyle='--',
+                        linewidth=1.5,
+                        label=(
+                            f"Mean iSingle: "
+                            f"{overall_mean:.1f} a.u."
+                        )
+                    )
+
+                    ax.set_title(
+                        f"Field iSingle Peaks "
+                        f"(n={len(df_is)} fields/files)",
+                        fontsize=10
+                    )
+
+                    ax.set_ylabel(
+                        "Single Fluorophore Intensity (a.u.)",
+                        fontsize=10
+                    )
+
+                    ax.legend(
+                        loc='upper right',
+                        fontsize=8
+                    )
+
+            # =========================================================
+            # SPOT PRECISION HISTOGRAM
+            # =========================================================
+            #
+            # mean_spot_precision is calculated for every trajectory as:
+            #
+            # sqrt(precision_x^2 + precision_y^2)
+            #
+            # and then averaged across the spots belonging to the track.
+            #
+            # summary_df has already passed the active Track Filtering
+            # parameters before reaching this function.
+            # =========================================================
+
+            elif current_mode == "spot_precision_hist":
+
+                if (
+                    summary_df.empty
+                    or 'mean_spot_precision'
+                    not in summary_df.columns
+                ):
+
+                    ax.text(
+                        0.5,
+                        0.5,
+                        "No spot precision data",
+                        ha='center',
+                        va='center',
+                        transform=ax.transAxes
+                    )
+
+                    continue
+
+                precision_vals = pd.to_numeric(
+                    summary_df[
+                        'mean_spot_precision'
+                    ],
+                    errors='coerce'
+                ).values
+
+                precision_vals = precision_vals[
+                    np.isfinite(precision_vals)
+                ]
+
+                # Precision cannot physically be negative.
+                precision_vals = precision_vals[
+                    precision_vals >= 0
+                ]
+
+                if len(precision_vals) == 0:
+
+                    ax.text(
+                        0.5,
+                        0.5,
+                        "No valid spot precision data",
+                        ha='center',
+                        va='center',
+                        transform=ax.transAxes
+                    )
+
+                    continue
+
+                # For log-X plotting there must not be zeros.
+                if use_log_x:
+                    precision_vals = precision_vals[
+                        precision_vals > 0
+                    ]
+
+                if len(precision_vals) == 0:
+
+                    ax.text(
+                        0.5,
+                        0.5,
+                        "No positive spot precision data "
+                        "available for log scale",
+                        ha='center',
+                        va='center',
+                        transform=ax.transAxes
+                    )
+
+                    continue
+
+                # Construct bins.
+                if use_log_x:
+
+                    if (
+                        precision_vals.min()
+                        == precision_vals.max()
+                    ):
+
+                        precision_bins = bins_count
+
+                    else:
+
+                        precision_bins = np.logspace(
+                            np.log10(
+                                precision_vals.min()
+                            ),
+                            np.log10(
+                                precision_vals.max()
+                            ),
+                            bins_count + 1
+                        )
+
+                else:
+
+                    precision_bins = bins_count
+
+                ax.hist(
+                    precision_vals,
+                    bins=precision_bins,
+                    color='#4A90E2',
+                    alpha=0.55,
+                    edgecolor='black',
+                    linewidth=0.5,
+                    label=(
+                        f"Filtered Tracks "
+                        f"(n={len(precision_vals)})"
+                    )
+                )
+
+                # Show active spot precision cutoffs
+                min_prec = (
+                    self.spin_min_spot_prec.value()
+                )
+
+                max_prec = (
+                    self.spin_max_spot_prec.value()
+                )
+
+                if min_prec > 0:
+
+                    ax.axvline(
+                        min_prec,
+                        color='#D55E00',
+                        linestyle='--',
+                        linewidth=1.5,
+                        label=(
+                            f"Min cutoff: "
+                            f"{min_prec:.1f} nm"
+                        )
+                    )
+
+                if max_prec > 0:
+
+                    ax.axvline(
+                        max_prec,
+                        color='#CC0000',
+                        linestyle='--',
+                        linewidth=1.5,
+                        label=(
+                            f"Max cutoff: "
+                            f"{max_prec:.1f} nm"
+                        )
+                    )
+
+                ax.set_title(
+                    "Mean Spot Precision of Filtered Trajectories "
+                    f"(n={len(precision_vals)})",
+                    fontsize=10
+                )
+
+                ax.set_xlabel(
+                    r"Mean Spot Precision "
+                    r"$\sqrt{\sigma_x^2+\sigma_y^2}$ (nm)",
+                    fontsize=10
+                )
+
+                ax.set_ylabel(
+                    "Trajectory Count",
+                    fontsize=10
+                )
+
+                ax.legend(
+                    loc='upper right',
+                    fontsize=8
+                )
+
+            # =========================================================
+            # TRACK LENGTH HISTOGRAM
+            # =========================================================
+            #
+            # This uses the per-trajectory track_length stored when
+            # diffusion_summary_df is generated.
+            #
+            # Therefore each histogram entry represents one track.
+            # =========================================================
+
+            elif current_mode == "track_length_hist":
+
+                if (
+                    summary_df.empty
+                    or 'track_length'
+                    not in summary_df.columns
+                ):
+
+                    ax.text(
+                        0.5,
+                        0.5,
+                        "No track length data",
+                        ha='center',
+                        va='center',
+                        transform=ax.transAxes
+                    )
+
+                    continue
+
+                track_lengths = pd.to_numeric(
+                    summary_df['track_length'],
+                    errors='coerce'
+                ).values
+
+                track_lengths = track_lengths[
+                    np.isfinite(track_lengths)
+                ]
+
+                track_lengths = track_lengths[
+                    track_lengths > 0
+                ]
+
+                if len(track_lengths) == 0:
+
+                    ax.text(
+                        0.5,
+                        0.5,
+                        "No valid track length data",
+                        ha='center',
+                        va='center',
+                        transform=ax.transAxes
+                    )
+
+                    continue
+
+                # Track lengths are discrete integer quantities.
+                #
+                # For small ranges integer-centred bins look much better.
+                # For very wide distributions the user-selected bin count
+                # is used so hundreds/thousands of bars are not created.
+
+                track_min = int(
+                    np.floor(track_lengths.min())
+                )
+
+                track_max = int(
+                    np.ceil(track_lengths.max())
+                )
+
+                integer_range = (
+                    track_max
+                    - track_min
+                    + 1
+                )
+
+                if (
+                    not use_log_x
+                    and integer_range <= bins_count
+                ):
+
+                    length_bins = np.arange(
+                        track_min - 0.5,
+                        track_max + 1.5,
+                        1.0
+                    )
+
+                elif use_log_x:
+
+                    if track_min == track_max:
+                        length_bins = bins_count
+
+                    else:
+                        length_bins = np.logspace(
+                            np.log10(
+                                max(track_lengths.min(), 1)
+                            ),
+                            np.log10(
+                                track_lengths.max()
+                            ),
+                            bins_count + 1
+                        )
+
+                else:
+
+                    length_bins = bins_count
+
+                ax.hist(
+                    track_lengths,
+                    bins=length_bins,
+                    color='#E69F00',
+                    alpha=0.55,
+                    edgecolor='black',
+                    linewidth=0.5,
+                    label=(
+                        f"Filtered Tracks "
+                        f"(n={len(track_lengths)})"
+                    )
+                )
+
+                # Show active track-length cutoffs.
+                min_len = (
+                    self.spin_min_len.value()
+                )
+
+                max_len = (
+                    self.spin_max_len.value()
+                )
+
+                if min_len > 0:
+
+                    ax.axvline(
+                        min_len,
+                        color='#0072B2',
+                        linestyle='--',
+                        linewidth=1.5,
+                        label=(
+                            f"Min cutoff: "
+                            f"{min_len} frames"
+                        )
+                    )
+
+                if max_len > 0:
+
+                    ax.axvline(
+                        max_len,
+                        color='#CC0000',
+                        linestyle='--',
+                        linewidth=1.5,
+                        label=(
+                            f"Max cutoff: "
+                            f"{max_len} frames"
+                        )
+                    )
+
+                ax.set_title(
+                    "Track Length of Filtered Trajectories "
+                    f"(n={len(track_lengths)})",
+                    fontsize=10
+                )
+
+                ax.set_xlabel(
+                    "Track Length (frames)",
+                    fontsize=10
+                )
+
+                ax.set_ylabel(
+                    "Trajectory Count",
+                    fontsize=10
+                )
+
+                ax.legend(
+                    loc='upper right',
+                    fontsize=8
+                )
 
             ax.grid(False)
 
         fig.tight_layout()
+
         self.stoich_canvas.draw()
 
     # ================= MSD VS TIME LAG PLOTTING (NEW TAB) =================
