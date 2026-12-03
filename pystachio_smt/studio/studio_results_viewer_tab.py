@@ -625,6 +625,13 @@ class ResultsViewerTab(QWidget):
         self.chk_apply_mask = QCheckBox("Apply Mask Filter to Tracks")
         self.chk_apply_mask.setChecked(False)
         self.chk_apply_mask.stateChanged.connect(self.refresh_all_plots)
+        
+        self.chk_remove_radial_cells = QCheckBox(
+            "Remove Entire Cells Crossing Radial Filter"
+        )
+        self.chk_remove_radial_cells.setChecked(False)
+        self.chk_remove_radial_cells.stateChanged.connect(
+            self.recalculate_and_refresh)
 
         mask_pattern_row = QWidget()
         mask_pattern_layout = QHBoxLayout(mask_pattern_row)
@@ -672,6 +679,7 @@ class ResultsViewerTab(QWidget):
         track_layout.addRow("Max Radial Dist:", self.spin_max_radial_dist)
         track_layout.addRow(self.chk_remove_neg)
         track_layout.addRow(self.chk_apply_mask)
+        track_layout.addRow(self.chk_remove_radial_cells)
         track_layout.addRow("Mask Pattern:", mask_pattern_row)
         track_layout.addRow("Mask Channel:", self.combo_mask_channel)
         track_layout.addRow(self.lbl_mask_info)
@@ -2256,6 +2264,10 @@ class ResultsViewerTab(QWidget):
                 'max_radial_dist_pct': self.spin_max_radial_dist.value(),
                 'radial_filter_circle': self.radial_filter_circle,
                 'negative_D_removed': self.chk_remove_neg.isChecked(),
+                'mask_edge_tolerance_px': 3.0,
+                'mask_assignment_method': 'nearest_eligible_cell',
+                'remove_cells_crossing_radial_boundary': (
+                    self.chk_remove_radial_cells.isChecked()),
                 'jdd_model': self.combo_jdd_model.currentText(),
                 'jump_lag_frames': self.spin_jump_lag.value(),
                 'spatial_jump_lag_frames': self.spatial_tab.spin_spatial_jump_lag.value(),
@@ -3519,6 +3531,89 @@ class ResultsViewerTab(QWidget):
             return next(iter(self.field_masks.values()))
         return None
     
+    def assign_track_to_mask_object(
+        self,
+        tx,
+        ty,
+        mask_entry,
+        tolerance_px=3.0):
+        """
+        Assign a trajectory to the closest cell mask.
+    
+        A trajectory qualifies for a cell when at least 50% of its
+        localisations are inside that cell or within tolerance_px
+        outside its boundary.
+    
+        If multiple cells qualify, choose the cell with the lowest
+        mean distance from the trajectory's localisations.
+    
+        Returns
+        -------
+        in_mask : bool
+        mask_object_id : int
+            1-based cell ID, or 0 if unassigned.
+        """
+    
+        object_distances = mask_entry['object_distances']
+    
+        if not object_distances:
+            return False, 0
+    
+        tx = np.asarray(tx, dtype=float)
+        ty = np.asarray(ty, dtype=float)
+    
+        rows = np.rint(ty).astype(int)
+        cols = np.rint(tx).astype(int)
+    
+        height, width = object_distances[0].shape
+    
+        valid = (
+            np.isfinite(tx)
+            & np.isfinite(ty)
+            & (rows >= 0)
+            & (rows < height)
+            & (cols >= 0)
+            & (cols < width)
+        )
+    
+        if not np.any(valid):
+            return False, 0
+    
+        best_object_id = 0
+        best_score = np.inf
+    
+        for object_id, distance_map in enumerate(
+            object_distances, start=1
+        ):
+    
+            distances = np.full(
+                len(tx),
+                np.inf,
+                dtype=float
+            )
+    
+            distances[valid] = distance_map[
+                rows[valid],
+                cols[valid]
+            ]
+    
+            accepted = distances <= tolerance_px
+    
+            fraction_accepted = np.mean(accepted)
+    
+            if fraction_accepted < 0.5:
+                continue
+    
+            # Compare distances for the full trajectory.
+            # Localisations outside the image cannot qualify.
+            score = float(np.mean(distances[valid]))
+    
+            if score < best_score:
+                best_score = score
+                best_object_id = object_id
+    
+        return best_object_id > 0, best_object_id
+    
     def recalculate_and_refresh(self):
         self.clear_fits()
 
@@ -3561,16 +3656,34 @@ class ResultsViewerTab(QWidget):
 
         mask_channel = self.combo_mask_channel.currentText()
         field_mask_cache = {}
+
         for fld in active_df['field'].unique():
+        
             m_info = self.get_mask_for_field(fld)
-            if m_info and m_info.get('object_masks'):
-                obj_list = m_info['object_masks']
-                tmat, _ = self.find_transformation_matrix(fld)
-                field_mask_cache[fld] = {
-                    'union_mask': np.any(obj_list, axis=0),
-                    'object_masks': obj_list,
-                    'tmat': tmat,
-                }
+        
+            if not m_info or not m_info.get('object_masks'):
+                continue
+        
+            obj_list = m_info['object_masks']
+        
+            tmat, _ = self.find_transformation_matrix(fld)
+        
+            object_distances = []
+        
+            for obj_mask in obj_list:
+        
+                distance_map = ndimage.distance_transform_edt(
+                    ~obj_mask
+                )
+        
+                object_distances.append(distance_map)
+        
+            field_mask_cache[fld] = {
+                'union_mask': np.any(obj_list, axis=0),
+                'object_masks': obj_list,
+                'object_distances': object_distances,
+                'tmat': tmat,
+            }
 
         results = []
         for track_id, track in active_df.groupby('global_track_id'):
@@ -3666,44 +3779,73 @@ class ResultsViewerTab(QWidget):
             radial_dists_pct = (radial_dists_px / ref_r) * 100.0 if ref_r > 0 else np.full_like(radial_dists_px, np.nan)
             mean_radial_dist_pct = float(np.nanmean(radial_dists_pct)) if len(radial_dists_pct) > 0 else np.nan
 
+            # =========================================================
+            # CELL MASK ASSIGNMENT WITH 3-PIXEL TOLERANCE
+            # =========================================================
+            
             in_mask = True
             mask_object_id = 0
+            
             if field in field_mask_cache:
+            
                 m_entry = field_mask_cache[field]
-                union_mask = m_entry['union_mask']
+            
                 tmat = m_entry['tmat']
-                mh, mw = union_mask.shape
-
-                tx = track_sorted['x'].values
-                ty = track_sorted['y'].values
-
-                # Map track coordinates into the mask's channel coordinate space if needed
+            
+                tx = track_sorted['x'].values.astype(float)
+                ty = track_sorted['y'].values.astype(float)
+            
+                # ---------------------------------------------------------
+                # Preserve existing channel-coordinate transformation
+                # ---------------------------------------------------------
+            
                 if channel != mask_channel and tmat is not None:
-                    if mask_channel == "Left Channel (L)" and channel == "Right Channel (R)":
-                        tx, ty = self.transform_track_coordinates(tx, ty, tmat)
-                    elif mask_channel == "Right Channel (R)" and channel == "Left Channel (L)":
-                        tmat_3x3 = np.vstack([tmat, [0, 0, 1]]) if tmat.shape == (2, 3) else tmat
+            
+                    if (
+                        mask_channel == "Left Channel (L)"
+                        and channel == "Right Channel (R)"
+                    ):
+            
+                        tx, ty = self.transform_track_coordinates(
+                            tx, ty, tmat
+                        )
+            
+                    elif (
+                        mask_channel == "Right Channel (R)"
+                        and channel == "Left Channel (L)"
+                    ):
+            
+                        tmat_3x3 = (
+                            np.vstack([tmat, [0, 0, 1]])
+                            if tmat.shape == (2, 3)
+                            else tmat
+                        )
+            
                         if tmat_3x3.shape == (3, 3):
-                            pts = np.vstack([tx, ty, np.ones_like(tx)])
+            
+                            pts = np.vstack([
+                                tx,
+                                ty,
+                                np.ones_like(tx)
+                            ])
+            
                             res = tmat_3x3 @ pts
-                            tx = res[0] / res[2] if np.any(res[2] != 0) else res[0]
-                            ty = res[1] / res[2] if np.any(res[2] != 0) else res[1]
-
-                cols = np.rint(tx).astype(int)
-                rows = np.rint(ty).astype(int)
-                valid_px = (rows >= 0) & (rows < mh) & (cols >= 0) & (cols < mw)
-
-                spot_in = np.zeros(len(tx), dtype=bool)
-                spot_in[valid_px] = union_mask[rows[valid_px], cols[valid_px]]
-                in_mask = bool(np.mean(spot_in) >= 0.5) if len(spot_in) > 0 else False
-
-                if in_mask:
-                    best_hits = 0
-                    for obj_idx, obj_m in enumerate(m_entry['object_masks'], 1):
-                        hits = int(np.sum(obj_m[rows[valid_px], cols[valid_px]]))
-                        if hits > best_hits:
-                            best_hits = hits
-                            mask_object_id = obj_idx
+            
+                            tx = res[0] / res[2]
+                            ty = res[1] / res[2]
+            
+                # ---------------------------------------------------------
+                # Assign track to nearest eligible cell
+                # ---------------------------------------------------------
+            
+                in_mask, mask_object_id = (
+                    self.assign_track_to_mask_object(
+                        tx,
+                        ty,
+                        m_entry,
+                        tolerance_px=3.0
+                    )
+                )
 
             results.append({
                 'global_track_id': track_id,
@@ -3728,6 +3870,88 @@ class ResultsViewerTab(QWidget):
                 'in_mask': in_mask,
                 'mask_object_id': mask_object_id
             })
+
+        # =========================================================
+        # IDENTIFY CELLS CROSSING THE RADIAL FILTER BOUNDARY
+        # =========================================================
+        
+        excluded_cells = set()
+        
+        radial_pct = self.spin_max_radial_dist.value()
+        
+        if (
+            self.chk_remove_radial_cells.isChecked()
+            and self.chk_apply_mask.isChecked()
+            and radial_pct > 0
+        ):
+        
+            for fld, m_entry in field_mask_cache.items():
+        
+                geom = field_geom_map.get(fld)
+        
+                if geom is None:
+                    continue
+        
+                cx = float(geom['center_x'])
+                cy = float(geom['center_y'])
+        
+                radius = (
+                    radial_pct / 100.0
+                ) * float(geom['ref_radius_px'])
+        
+                if radius <= 0:
+                    continue
+        
+                for object_id, obj_mask in enumerate(
+                    m_entry['object_masks'], start=1
+                ):
+        
+                    rows, cols = np.nonzero(obj_mask)
+        
+                    if len(rows) == 0:
+                        continue
+        
+                    # Convert mask coordinates to the field reference
+                    # coordinate system when the mask is in R space.
+                    xx = cols.astype(float)
+                    yy = rows.astype(float)
+        
+                    if (
+                        mask_channel == "Right Channel (R)"
+                        and m_entry['tmat'] is not None
+                    ):
+                        xx, yy = self.transform_track_coordinates(
+                            xx,
+                            yy,
+                            m_entry['tmat']
+                        )
+        
+                    distances = np.sqrt(
+                        (xx - cx)**2 + (yy - cy)**2
+                    )
+        
+                    # Cell crosses the radial circle boundary if some
+                    # mask pixels are inside and others are outside.
+                    crosses_boundary = (
+                        np.min(distances) <= radius
+                        and np.max(distances) >= radius
+                    )
+        
+                    if crosses_boundary:
+                        excluded_cells.add((fld, object_id))
+        
+        # Record whether each trajectory belongs to an excluded cell.
+        for result in results:
+        
+            cell_key = (
+                result['field'],
+                result['mask_object_id']
+            )
+        
+            result['radial_cell_excluded'] = (
+                result['mask_object_id'] > 0
+                and cell_key in excluded_cells
+            )
 
         # Pass 2 for 2-Pass Pooled CVE using step-weighted sigma^2 from fitting.py
         if estimator_mode == "CVE (2-Pass Pooled Loc. Error)" and results:
@@ -3811,11 +4035,32 @@ class ResultsViewerTab(QWidget):
             if max_radial_pct > 0:
                 df = df[df['mean_radial_dist_pct'].notna() & (df['mean_radial_dist_pct'] <= max_radial_pct)]
 
-        # TIFF Mask Filter (0.0 = Off / Unchecked)
+        # ---------------------------------------------------------
+        # TIFF MASK FILTER
+        # ---------------------------------------------------------
+        
         if self.chk_apply_mask.isChecked() and 'in_mask' in df.columns:
-            has_any_mask = bool(self.field_masks) or (self.global_mask is not None)
+        
+            has_any_mask = (
+                bool(self.field_masks)
+                or self.global_mask is not None
+            )
+        
             if has_any_mask:
+        
+                # Keep tracks assigned to a cell within 3 pixels.
                 df = df[df['in_mask']]
+        
+                # Optional whole-cell radial exclusion.
+                if (
+                    self.chk_remove_radial_cells.isChecked()
+                    and self.spin_max_radial_dist.value() > 0
+                    and 'radial_cell_excluded' in df.columns
+                ):
+        
+                    df = df[
+                        ~df['radial_cell_excluded']
+                    ]
 
         if self.chk_remove_neg.isChecked():
             df = df[df['D'] > 0]
