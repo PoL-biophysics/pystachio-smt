@@ -679,37 +679,74 @@ class ResultsViewerTab(QWidget):
         track_group.setLayout(track_layout)
         sidebar_layout.addWidget(track_group)
 
-        # 5b. iSINGLE TRACK FILTERING BOX (ALWAYS UNCHECKED BY DEFAULT)
+        # 5b. iSINGLE TRACK FILTERING BOX
+        # L and R channel cutoffs can be enabled independently.
         self.isingle_filter_group = QGroupBox("iSingle Track Filtering")
         isingle_layout = QFormLayout()
         isingle_layout.setVerticalSpacing(6)
-
-        self.chk_filter_intensity = QCheckBox("Filter Trajectories by iSingle Range [0.5–1.5×]")
-        self.chk_filter_intensity.setChecked(False)
-
-        # Channel L / Mono iSingle SpinBox
+        
+        # ---------------------------------------------------------
+        # LEFT / SINGLE CHANNEL
+        # ---------------------------------------------------------
+        self.chk_filter_intensity_L = QCheckBox(
+            "Apply L iSingle Cutoff [0.5–1.5×]"
+        )
+        self.chk_filter_intensity_L.setChecked(False)
+        self.chk_filter_intensity_L.setToolTip(
+            "Filter Left Channel trajectories using the L-channel iSingle range "
+            "0.5×iSingle to 1.5×iSingle. "
+            "For single-channel data, this checkbox controls the iSingle filter."
+        )
+        
         self.lbl_isingle_L = QLabel("iSingle Value:")
+        
         self.spin_isingle_L = NoScrollDoubleSpinBox()
         self.spin_isingle_L.setDecimals(1)
         self.spin_isingle_L.setRange(0.0, 1000000.0)
         self.spin_isingle_L.setValue(default_isingle)
         self.spin_isingle_L.setSingleStep(100.0)
         self.spin_isingle_L.setSuffix(" a.u.")
-
-        # Channel R iSingle SpinBox (Visible when num_channels == 2)
+        self.spin_isingle_L.setToolTip(
+            "Left/single-channel iSingle value used to define "
+            "the trajectory intensity cutoff range."
+        )
+        
+        # ---------------------------------------------------------
+        # RIGHT CHANNEL
+        # ---------------------------------------------------------
+        self.chk_filter_intensity_R = QCheckBox(
+            "Apply R iSingle Cutoff [0.5–1.5×]"
+        )
+        self.chk_filter_intensity_R.setChecked(False)
+        self.chk_filter_intensity_R.setToolTip(
+            "Filter Right Channel trajectories using the R-channel iSingle range "
+            "0.5×iSingle to 1.5×iSingle."
+        )
+        
         self.lbl_isingle_R = QLabel("iSingle (R):")
+        
         self.spin_isingle_R = NoScrollDoubleSpinBox()
         self.spin_isingle_R.setDecimals(1)
         self.spin_isingle_R.setRange(0.0, 1000000.0)
         self.spin_isingle_R.setValue(default_isingle)
         self.spin_isingle_R.setSingleStep(100.0)
         self.spin_isingle_R.setSuffix(" a.u.")
+        self.spin_isingle_R.setToolTip(
+            "Right-channel iSingle value used to define "
+            "the trajectory intensity cutoff range."
+        )
+        
+        # R controls are only relevant when multiple channels exist.
+        self.chk_filter_intensity_R.setVisible(False)
         self.lbl_isingle_R.setVisible(False)
         self.spin_isingle_R.setVisible(False)
-
-        isingle_layout.addRow(self.chk_filter_intensity)
+        
+        isingle_layout.addRow(self.chk_filter_intensity_L)
         isingle_layout.addRow(self.lbl_isingle_L, self.spin_isingle_L)
+        
+        isingle_layout.addRow(self.chk_filter_intensity_R)
         isingle_layout.addRow(self.lbl_isingle_R, self.spin_isingle_R)
+        
         self.isingle_filter_group.setLayout(isingle_layout)
         sidebar_layout.addWidget(self.isingle_filter_group)
 
@@ -717,28 +754,61 @@ class ResultsViewerTab(QWidget):
         self.diff_hist_group = QGroupBox("Diffusion Histogram Controls")
         diff_layout = QFormLayout()
         diff_layout.setVerticalSpacing(6)
-
+        
         self.spin_bin_size = NoScrollDoubleSpinBox()
         self.spin_bin_size.setRange(0.0001, 100.0)
         self.spin_bin_size.setDecimals(4)
         self.spin_bin_size.setValue(0.02)
         self.spin_bin_size.setSingleStep(0.005)
         self.spin_bin_size.setSuffix(" μm²/s")
-
+        
         self.spin_bins = NoScrollSpinBox()
         self.spin_bins.setRange(5, 200)
         self.spin_bins.setValue(35)
-
+        
+        # Minimum displayed X-axis value for diffusion histogram.
+        # 0 = automatic axis scaling.
+        self.spin_diff_xmin = NoScrollDoubleSpinBox()
+        self.spin_diff_xmin.setDecimals(3)
+        self.spin_diff_xmin.setRange(0.0, 1000.0)
+        self.spin_diff_xmin.setValue(0.0)
+        self.spin_diff_xmin.setSingleStep(0.1)
+        self.spin_diff_xmin.setSuffix(" μm²/s")
+        self.spin_diff_xmin.setSpecialValueText("Auto")
+        self.spin_diff_xmin.setToolTip(
+            "Minimum displayed X-axis value for the diffusion coefficient histogram. "
+            "Set to 0 for automatic scaling. This only changes the displayed axis "
+            "and does not filter trajectories or affect model fitting."
+        )
+        
+        # Maximum displayed X-axis value for diffusion histogram.
+        # 0 = automatic axis scaling.
+        self.spin_diff_xmax = NoScrollDoubleSpinBox()
+        self.spin_diff_xmax.setDecimals(3)
+        self.spin_diff_xmax.setRange(0.0, 1000.0)
+        self.spin_diff_xmax.setValue(0.0)
+        self.spin_diff_xmax.setSingleStep(0.1)
+        self.spin_diff_xmax.setSuffix(" μm²/s")
+        self.spin_diff_xmax.setSpecialValueText("Auto")
+        self.spin_diff_xmax.setToolTip(
+            "Maximum displayed X-axis value for the diffusion coefficient histogram. "
+            "Set to 0 for automatic scaling. This only changes the displayed axis "
+            "and does not filter trajectories or affect model fitting."
+        )
+        
         self.chk_log_scale = QCheckBox("Log10 Scale [log10(D)]")
         self.chk_log_scale.setChecked(False)
-
+        
         self.chk_kde = QCheckBox("Kernel Density Estimate (KDE)")
         self.chk_kde.setChecked(False)
-
+        
         diff_layout.addRow("Bin Size (D):", self.spin_bin_size)
         diff_layout.addRow("Histogram Bins:", self.spin_bins)
+        diff_layout.addRow("X Axis Minimum:", self.spin_diff_xmin)
+        diff_layout.addRow("X Axis Maximum:", self.spin_diff_xmax)
         diff_layout.addRow(self.chk_log_scale)
         diff_layout.addRow(self.chk_kde)
+        
         self.diff_hist_group.setLayout(diff_layout)
         sidebar_layout.addWidget(self.diff_hist_group)
 
@@ -1175,18 +1245,26 @@ class ResultsViewerTab(QWidget):
         self.spin_jump_lag.valueChanged.connect(self.refresh_all_plots)
         self.spin_jump_bin_size.valueChanged.connect(self.on_jump_bin_size_changed)
         self.spin_bins_jump.valueChanged.connect(self.on_jump_bins_changed)
+        
         self.spin_bin_size.valueChanged.connect(self.refresh_all_plots)
         self.spin_bins.valueChanged.connect(self.refresh_all_plots)
+        self.spin_diff_xmin.valueChanged.connect(self.refresh_all_plots)
+        self.spin_diff_xmax.valueChanged.connect(self.refresh_all_plots)
         self.chk_log_scale.stateChanged.connect(self.refresh_all_plots)
         self.chk_kde.stateChanged.connect(self.refresh_all_plots)
+        
         self.chk_show_subcomponents.stateChanged.connect(self.refresh_all_plots)
         self.chk_show_non_best.stateChanged.connect(self.refresh_all_plots)
         self.chk_show_subcomponents_jump.stateChanged.connect(self.refresh_all_plots)
         self.chk_kde_jump.stateChanged.connect(self.refresh_all_plots)
         self.chk_show_non_best_jump.stateChanged.connect(self.refresh_all_plots)
-        self.chk_filter_intensity.stateChanged.connect(self.on_intensity_filter_changed)
-        self.spin_isingle_L.valueChanged.connect(self.on_intensity_filter_changed)
-        self.spin_isingle_R.valueChanged.connect(self.on_intensity_filter_changed)
+        self.chk_filter_intensity_L.stateChanged.connect(self.on_intensity_filter_changed)
+        self.chk_filter_intensity_R.stateChanged.connect(
+            self.on_intensity_filter_changed)
+        self.spin_isingle_L.valueChanged.connect(
+            self.on_intensity_filter_changed)
+        self.spin_isingle_R.valueChanged.connect(
+            self.on_intensity_filter_changed)
 
         # Synchronized Cutoff Signal Connections
         self.spin_isingle_fraction.valueChanged.connect(
@@ -1372,39 +1450,127 @@ class ResultsViewerTab(QWidget):
             self._render_tab_widget(active_tab)
 
     def update_channel_visibility(self):
-        """Shows or hides channel selector and channel-specific iSingle spinboxes based on num_channels."""
+        """
+        Shows or hides the channel selector based on the existing multi-channel
+        behaviour, while showing L/R iSingle controls according to which
+        channels are actually present.
+        """
+    
         if self.trajectories_df.empty or 'channel' not in self.trajectories_df.columns:
             has_multiple_channels = False
+            has_L = False
+            has_R = False
+    
         else:
             selected_sample = self.sample_selector.currentText()
+    
             if selected_sample == "All Samples Combined" or not selected_sample:
                 active_df = self.trajectories_df
             else:
-                active_df = self.trajectories_df[self.trajectories_df['sample'] == selected_sample]
-
+                active_df = self.trajectories_df[
+                    self.trajectories_df['sample'] == selected_sample
+                ]
+    
+            # ---------------------------------------------------------
+            # KEEP EXISTING CHANNEL SELECTOR LOGIC
+            # ---------------------------------------------------------
             unique_channels = active_df['channel'].nunique()
             has_multiple_channels = unique_channels > 1
-
+    
+            # ---------------------------------------------------------
+            # NEW: determine which actual channels are present
+            # This is used ONLY for the iSingle controls.
+            # ---------------------------------------------------------
+            available_channels = set(
+                active_df['channel']
+                .dropna()
+                .astype(str)
+                .unique()
+            )
+    
+            has_L = "Left Channel (L)" in available_channels
+            has_R = "Right Channel (R)" in available_channels
+    
+        # ============================================================
+        # EXISTING CHANNEL SELECTOR VISIBILITY
+        # ============================================================
         self.lbl_channel.setVisible(has_multiple_channels)
         self.channel_selector.setVisible(has_multiple_channels)
-
+    
+        # ============================================================
+        # NEW: iSingle controls are independently visible for L and R
+        # ============================================================
+    
+        # L controls
+        self.chk_filter_intensity_L.setVisible(has_L)
+        self.lbl_isingle_L.setVisible(has_L)
+        self.spin_isingle_L.setVisible(has_L)
+    
+        # R controls
+        self.chk_filter_intensity_R.setVisible(has_R)
+        self.lbl_isingle_R.setVisible(has_R)
+        self.spin_isingle_R.setVisible(has_R)
+    
+        # Use explicit channel labels
+        self.lbl_isingle_L.setText("iSingle (L):")
+        self.lbl_isingle_R.setText("iSingle (R):")
+    
+        self.chk_filter_intensity_L.setText(
+            "Apply L iSingle Cutoff [0.5–1.5×]"
+        )
+    
+        self.chk_filter_intensity_R.setText(
+            "Apply R iSingle Cutoff [0.5–1.5×]"
+        )
+    
+        # If a channel isn't present, make sure an old hidden
+        # checkbox cannot leave its filter active.
+        if not has_L:
+            self.chk_filter_intensity_L.blockSignals(True)
+            self.chk_filter_intensity_L.setChecked(False)
+            self.chk_filter_intensity_L.blockSignals(False)
+    
+        if not has_R:
+            self.chk_filter_intensity_R.blockSignals(True)
+            self.chk_filter_intensity_R.setChecked(False)
+            self.chk_filter_intensity_R.blockSignals(False)
+    
+        # ============================================================
+        # KEEP EXISTING MULTI-CHANNEL SELECTION BEHAVIOUR
+        # ============================================================
         if has_multiple_channels:
-            self.lbl_isingle_L.setText("iSingle (L):")
-            self.lbl_isingle_R.setVisible(True)
-            self.spin_isingle_R.setVisible(True)
-            target_chan = getattr(self, 'config_channel', "Left Channel (L)") or "Left Channel (L)"
+            target_chan = (
+                getattr(
+                    self,
+                    'config_channel',
+                    "Left Channel (L)"
+                )
+                or "Left Channel (L)"
+            )
+    
             idx = self.channel_selector.findText(target_chan)
+    
             if idx >= 0:
                 self.channel_selector.blockSignals(True)
                 self.channel_selector.setCurrentIndex(idx)
                 self.channel_selector.blockSignals(False)
+    
         else:
-            self.lbl_isingle_L.setText("iSingle Value:")
-            self.lbl_isingle_R.setVisible(False)
-            self.spin_isingle_R.setVisible(False)
-            self.channel_selector.blockSignals(True)
-            self.channel_selector.setCurrentIndex(0)
-            self.channel_selector.blockSignals(False)
+            # Single-channel dataset: keep selector hidden but make its
+            # internal value agree with the channel that actually exists.
+            if has_L:
+                target_chan = "Left Channel (L)"
+            elif has_R:
+                target_chan = "Right Channel (R)"
+            else:
+                target_chan = "Both Channels (Overlay)"
+        
+            idx = self.channel_selector.findText(target_chan)
+        
+            if idx >= 0:
+                self.channel_selector.blockSignals(True)
+                self.channel_selector.setCurrentIndex(idx)
+                self.channel_selector.blockSignals(False)
 
 # ================= BIDIRECTIONAL CUTOFF SYNCHRONIZATION HELPERS =================
 
@@ -1530,22 +1696,48 @@ class ResultsViewerTab(QWidget):
             )
             return
 
-        info_lines = []
-        if "Left Channel (L)" in calculated_peaks or not has_multi:
-            key = "Left Channel (L)" if "Left Channel (L)" in calculated_peaks else list(calculated_peaks.keys())[0]
-            peak_L, n_L = calculated_peaks[key]
+        info_lines = []        
+        # Left channel
+        if "Left Channel (L)" in calculated_peaks:
+            peak_L, n_L = calculated_peaks["Left Channel (L)"]
+        
             self.spin_isingle_L.blockSignals(True)
             self.spin_isingle_L.setValue(peak_L)
             self.spin_isingle_L.blockSignals(False)
-            label_L = "iSingle (L)" if has_multi else "iSingle"
-            info_lines.append(f"• <b>{label_L}:</b> {peak_L:.1f} a.u. (KDE Peak, n={n_L} {unit_label})")
-
-        if "Right Channel (R)" in calculated_peaks and has_multi:
+        
+            info_lines.append(
+                f"• <b>iSingle (L):</b> "
+                f"{peak_L:.1f} a.u. "
+                f"(KDE Peak, n={n_L} {unit_label})"
+            )
+        
+        # Right channel
+        if "Right Channel (R)" in calculated_peaks:
             peak_R, n_R = calculated_peaks["Right Channel (R)"]
+        
             self.spin_isingle_R.blockSignals(True)
             self.spin_isingle_R.setValue(peak_R)
             self.spin_isingle_R.blockSignals(False)
-            info_lines.append(f"• <b>iSingle (R):</b> {peak_R:.1f} a.u. (KDE Peak, n={n_R} {unit_label})")
+        
+            info_lines.append(
+                f"• <b>iSingle (R):</b> "
+                f"{peak_R:.1f} a.u. "
+                f"(KDE Peak, n={n_R} {unit_label})"
+            )
+        
+        # Generic single-channel fallback, only if the data genuinely
+        # does not identify itself as L or R.
+        for chan, (peak, n_vals) in calculated_peaks.items():
+            if chan not in ("Left Channel (L)", "Right Channel (R)"):
+                self.spin_isingle_L.blockSignals(True)
+                self.spin_isingle_L.setValue(peak)
+                self.spin_isingle_L.blockSignals(False)
+        
+                info_lines.append(
+                    f"• <b>iSingle:</b> "
+                    f"{peak:.1f} a.u. "
+                    f"(KDE Peak, n={n_vals} {unit_label})"
+                )
 
         QMessageBox.information(
             self,
@@ -2019,7 +2211,8 @@ class ResultsViewerTab(QWidget):
                 'log_scale_enabled': self.chk_log_scale.isChecked(),
                 'kde_enabled': self.chk_kde.isChecked(),
                 'jump_kde_enabled': self.chk_kde_jump.isChecked(),
-                'intensity_filter_enabled': self.chk_filter_intensity.isChecked(),
+                'intensity_filter_L_enabled': self.chk_filter_intensity_L.isChecked(),
+                'intensity_filter_R_enabled': self.chk_filter_intensity_R.isChecked(),
                 'isingle_value_L': self.spin_isingle_L.value(),
                 'isingle_value_R': self.spin_isingle_R.value(),
                 'isingle_fraction': self.spin_isingle_fraction.value(),
@@ -3565,18 +3758,78 @@ class ResultsViewerTab(QWidget):
         if self.chk_remove_neg.isChecked():
             df = df[df['D'] > 0]
 
-        # iSingle Intensity Filter: Applied ONLY if checkbox is explicitly checked
-        if self.chk_filter_intensity.isChecked():
-            isingle_L = self.spin_isingle_L.value()
-            low_bound_L, high_bound_L = 0.5 * isingle_L, 1.5 * isingle_L
-
-            isingle_R = self.spin_isingle_R.value()
-            low_bound_R, high_bound_R = 0.5 * isingle_R, 1.5 * isingle_R
-
-            mask_L = (df['channel'] != "Right Channel (R)") & (df['mean_intensity'] >= low_bound_L) & (df['mean_intensity'] <= high_bound_L)
-            mask_R = (df['channel'] == "Right Channel (R)") & (df['mean_intensity'] >= low_bound_R) & (df['mean_intensity'] <= high_bound_R)
-
-            df = df[mask_L | mask_R]
+        # ---------------------------------------------------------
+        # Channel-specific iSingle intensity filtering
+        # ---------------------------------------------------------
+        # L and R filters are independent.
+        #
+        # If a channel's checkbox is unchecked, trajectories from that
+        # channel pass through unchanged.
+        #
+        # Single-channel datasets use the L checkbox/value.
+        
+        apply_isingle_L = self.chk_filter_intensity_L.isChecked()
+        apply_isingle_R = self.chk_filter_intensity_R.isChecked() 
+        
+        
+        if apply_isingle_L or apply_isingle_R:
+        
+            # Start by allowing everything through.
+            keep_mask = pd.Series(
+                True,
+                index=df.index,
+                dtype=bool
+            )
+        
+            # -----------------------------------------------------
+            # LEFT / SINGLE CHANNEL FILTER
+            # -----------------------------------------------------
+            if apply_isingle_L:
+                isingle_L = self.spin_isingle_L.value()
+        
+                low_bound_L = 0.5 * isingle_L
+                high_bound_L = 1.5 * isingle_L
+        
+                # Anything that is not explicitly Right Channel is
+                # treated as L / single-channel data.
+                is_L_or_single = (
+                    df['channel'] != "Right Channel (R)"
+                )
+        
+                passes_L = (
+                    df['mean_intensity'].notna()
+                    & (df['mean_intensity'] >= low_bound_L)
+                    & (df['mean_intensity'] <= high_bound_L)
+                )
+        
+                # Only replace the keep state for L/single tracks.
+                keep_mask.loc[is_L_or_single] = passes_L.loc[
+                    is_L_or_single
+                ]
+        
+            # -----------------------------------------------------
+            # RIGHT CHANNEL FILTER
+            # -----------------------------------------------------
+            if apply_isingle_R:
+                isingle_R = self.spin_isingle_R.value()
+        
+                low_bound_R = 0.5 * isingle_R
+                high_bound_R = 1.5 * isingle_R
+        
+                is_R = (
+                    df['channel'] == "Right Channel (R)"
+                )
+        
+                passes_R = (
+                    df['mean_intensity'].notna()
+                    & (df['mean_intensity'] >= low_bound_R)
+                    & (df['mean_intensity'] <= high_bound_R)
+                )
+        
+                # Only replace the keep state for R tracks.
+                keep_mask.loc[is_R] = passes_R.loc[is_R]
+        
+            df = df[keep_mask]
 
         if apply_field_filter:
             df = self.filter_df_by_field(df)
@@ -3627,14 +3880,31 @@ class ResultsViewerTab(QWidget):
 
             chan_label = self.channel_selector.currentText() if self.channel_selector.isVisible() else "Single Channel"
 
-            if self.chk_filter_intensity.isChecked():
-                if self.channel_selector.isVisible() and self.spin_isingle_R.isVisible():
-                    intensity_filter_label = f"Active [L: {self.spin_isingle_L.value():.1f}, R: {self.spin_isingle_R.value():.1f}]"
+            isingle_status = []
+
+            if self.chk_filter_intensity_L.isChecked():
+                if self.channel_selector.isVisible():
+                    isingle_status.append(
+                        f"L: {self.spin_isingle_L.value():.1f}"
+                    )
                 else:
-                    intensity_filter_label = f"Active [{self.spin_isingle_L.value():.1f}]"
+                    isingle_status.append(
+                        f"{self.spin_isingle_L.value():.1f}"
+                    )
+            
+            if (
+                self.chk_filter_intensity_R.isChecked()):
+                isingle_status.append(
+                    f"R: {self.spin_isingle_R.value():.1f}"
+                )
+            
+            if isingle_status:
+                intensity_filter_label = (
+                    "Active [" + ", ".join(isingle_status) + "]"
+                )
             else:
                 intensity_filter_label = "Off"
-
+                
             def _fmt_range(min_v, max_v, fmt, unit=""):
                 has_min, has_max = min_v > 0, max_v > 0
                 suffix = f" {unit}" if unit else ""
@@ -3853,12 +4123,55 @@ class ResultsViewerTab(QWidget):
 
         field_suffix = self.get_field_title_suffix()
 
-        ax.set_title(f"Diffusion Coefficient Distribution — {self.sample_selector.currentText()} [{selected_chan}]{field_suffix}", fontsize=11)
+        ax.set_title(
+            f"Diffusion Coefficient Distribution — "
+            f"{self.sample_selector.currentText()} "
+            f"[{selected_chan}]{field_suffix}",
+            fontsize=11
+        )
+        
         ax.set_xlabel(x_label, fontsize=11)
         ax.set_ylabel("Trajectory Count", fontsize=11)
+    
+        x_min = self.spin_diff_xmin.value()
+        x_max = self.spin_diff_xmax.value()
+        
+        if use_log:
+            # GUI values are specified in physical D units (μm²/s),
+            # but the plotted X values are log10(D).
+        
+            if x_min > 0 and x_max > 0 and x_max > x_min:
+                ax.set_xlim(
+                    left=np.log10(x_min),
+                    right=np.log10(x_max)
+                )
+            elif x_min > 0:
+                ax.set_xlim(
+                    left=np.log10(x_min)
+                )
+            elif x_max > 0:
+                ax.set_xlim(
+                    right=np.log10(x_max)
+                )
+        
+        else:
+            # Normal linear D axis.
+            if x_min > 0 and x_max > 0 and x_max > x_min:
+                ax.set_xlim(
+                    left=x_min,
+                    right=x_max
+                )
+            elif x_min > 0:
+                ax.set_xlim(
+                    left=x_min
+                )
+            elif x_max > 0:
+                ax.set_xlim(
+                    right=x_max
+                )
+        
         ax.legend(loc='upper right', fontsize=9)
         ax.grid(False)
-
         self.diff_canvas.draw()
 
     def plot_jump_distance_histogram(self, summary_df):
