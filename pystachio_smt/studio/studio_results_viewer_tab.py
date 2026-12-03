@@ -1323,14 +1323,76 @@ class ResultsViewerTab(QWidget):
         self.tabs = QTabWidget()
         splitter.addWidget(self.tabs)
 
-        # TAB 1: Diffusion Coefficient Histogram
+        # =========================================================
+        # TAB 1: DIFFUSION DISTRIBUTION PLOTS
+        # =========================================================
+        
         self.tab_diff = QWidget()
-        self.diff_canvas = MplCanvas(self)
-        self.diff_toolbar = NavigationToolbar(self.diff_canvas, self)
         layout_diff = QVBoxLayout(self.tab_diff)
+        
+        # ---------------------------------------------------------
+        # Plot selector above the graph
+        # ---------------------------------------------------------
+        diff_top_bar = QHBoxLayout()
+        diff_top_bar.setSpacing(8)
+        
+        lbl_diff_plot = QLabel("Plot Selector:")
+        lbl_diff_plot.setStyleSheet("font-weight: bold;")
+        
+        self.combo_diff_plot = NoScrollComboBox()
+        self.combo_diff_plot.setFocusPolicy(
+            Qt.FocusPolicy.StrongFocus
+        )
+        
+        self.combo_diff_plot.addItem(
+            "Diffusion Coefficient Histogram",
+            userData="histogram"
+        )
+        
+        self.combo_diff_plot.addItem(
+            "Diffusion Coefficient Jitter Violin Plot",
+            userData="violin"
+        )
+        
+        self.combo_diff_plot.addItem(
+            "Diffusion Coefficient Jitter Boxplot",
+            userData="boxplot"
+        )
+        
+        diff_top_bar.addWidget(lbl_diff_plot)
+        diff_top_bar.addWidget(self.combo_diff_plot, 1)
+        
+        layout_diff.addLayout(diff_top_bar)
+        
+        # ---------------------------------------------------------
+        # Full-size Matplotlib canvas
+        # ---------------------------------------------------------
+        self.diff_canvas = MplCanvas(
+            self,
+            width=8,
+            height=6,
+            dpi=100
+        )
+        
+        self.diff_toolbar = NavigationToolbar(
+            self.diff_canvas,
+            self
+        )
+        
         layout_diff.addWidget(self.diff_toolbar)
-        layout_diff.addWidget(self.diff_canvas)
-        self.tabs.addTab(self.tab_diff, "Diffusion Coefficient Histogram (D)")
+        layout_diff.addWidget(self.diff_canvas, 1)
+        
+        # ---------------------------------------------------------
+        # Plot selection event
+        # ---------------------------------------------------------
+        self.combo_diff_plot.currentIndexChanged.connect(
+            self.on_diffusion_plot_changed
+        )
+        
+        self.tabs.addTab(
+            self.tab_diff,
+            "Diffusion Coefficient Histogram (D)"
+        )
 
         # TAB 2: Jump Distance Histogram
         self.tab_jump = QWidget()
@@ -3847,7 +3909,7 @@ class ResultsViewerTab(QWidget):
                 summary_df = self.get_filtered_summary_df()
 
             if tab_widget is self.tab_diff:
-                self.plot_diffusion_histogram(summary_df)
+                self.plot_selected_diffusion_distribution(summary_df)
             elif tab_widget is self.tab_jump:
                 self.plot_jump_distance_histogram(summary_df)
             elif tab_widget is self.single_field_tab:
@@ -3976,6 +4038,44 @@ class ResultsViewerTab(QWidget):
         active_tab = self.tabs.currentWidget()
         if active_tab is not None:
             self._render_tab_widget(active_tab, summary_df=summary_df)
+            
+    def on_diffusion_plot_changed(self, index=None):
+        """
+        Redraw the Diffusion tab when the plot selector changes.
+    
+        Uses the current filtered trajectory summary so that
+        all plots respond to active track filtering.
+        """
+    
+        summary_df = self.get_filtered_summary_df()
+    
+        self.plot_selected_diffusion_distribution(summary_df)
+
+
+    def plot_selected_diffusion_distribution(self, summary_df):
+        """
+        Render the selected full-size diffusion plot.
+        """
+    
+        plot_mode = self.combo_diff_plot.currentData()
+    
+        if plot_mode == "violin":
+    
+            self.plot_diffusion_summary_distributions(
+                summary_df,
+                plot_type="violin"
+            )
+    
+        elif plot_mode == "boxplot":
+    
+            self.plot_diffusion_summary_distributions(
+                summary_df,
+                plot_type="boxplot"
+            )
+    
+        else:
+    
+            self.plot_diffusion_histogram(summary_df)
 
     def plot_diffusion_histogram(self, summary_df):
         ax = self.diff_canvas.axes
@@ -4173,6 +4273,317 @@ class ResultsViewerTab(QWidget):
         ax.legend(loc='upper right', fontsize=9)
         ax.grid(False)
         self.diff_canvas.draw()
+
+    def plot_diffusion_summary_distributions(
+        self,
+        summary_df,
+        plot_type="violin"):
+        """
+        Full-size diffusion coefficient jitter violin or boxplot.
+    
+        Uses the same filtered trajectory summary as the histogram.
+    
+        Supports:
+            - L-only data
+            - R-only data
+            - L/R overlay
+            - Track filtering
+            - iSingle filtering
+            - Field filtering
+    
+        Each point represents one surviving trajectory.
+        """
+    
+        ax = self.diff_canvas.axes
+        ax.clear()
+    
+        # ---------------------------------------------------------
+        # Handle empty data
+        # ---------------------------------------------------------
+        if summary_df.empty or 'D' not in summary_df.columns:
+    
+            ax.text(
+                0.5, 0.5,
+                "No trajectories after filtering",
+                ha='center',
+                va='center',
+                transform=ax.transAxes,
+                fontsize=11
+            )
+    
+            ax.set_xticks([])
+            ax.set_yticks([])
+            ax.grid(False)
+    
+            self.diff_canvas.draw_idle()
+            return
+    
+        # ---------------------------------------------------------
+        # Prepare diffusion coefficient data
+        # ---------------------------------------------------------
+        plot_df = summary_df.copy()
+    
+        plot_df['D'] = pd.to_numeric(
+            plot_df['D'],
+            errors='coerce'
+        )
+    
+        plot_df = plot_df[
+            np.isfinite(plot_df['D'])
+        ].copy()
+    
+        # ---------------------------------------------------------
+        # Channel colours
+        # ---------------------------------------------------------
+        channel_colours = {
+            "Left Channel (L)": "#008080",
+            "Right Channel (R)": "#D81B60",
+            "Single Channel": "#4A90E2"
+        }
+    
+        channel_order = [
+            "Left Channel (L)",
+            "Right Channel (R)"
+        ]
+    
+        data_groups = []
+        labels = []
+        colours = []
+    
+        # ---------------------------------------------------------
+        # Separate L and R distributions
+        # ---------------------------------------------------------
+        for channel in channel_order:
+    
+            chan_df = plot_df[
+                plot_df['channel'] == channel
+            ]
+    
+            values = chan_df['D'].to_numpy(dtype=float)
+    
+            if len(values) == 0:
+                continue
+    
+            data_groups.append(values)
+    
+            if channel == "Left Channel (L)":
+                labels.append("L")
+            else:
+                labels.append("R")
+    
+            colours.append(channel_colours[channel])
+    
+        # Generic single-channel fallback
+        other_df = plot_df[
+            ~plot_df['channel'].isin(channel_order)
+        ]
+    
+        if not other_df.empty:
+    
+            values = other_df['D'].to_numpy(dtype=float)
+    
+            if len(values) > 0:
+    
+                data_groups.append(values)
+                labels.append("Single")
+                colours.append(
+                    channel_colours["Single Channel"]
+                )
+    
+        if not data_groups:
+    
+            ax.text(
+                0.5, 0.5,
+                "No valid diffusion coefficients",
+                ha='center',
+                va='center',
+                transform=ax.transAxes
+            )
+    
+            ax.grid(False)
+            self.diff_canvas.draw_idle()
+            return
+    
+        positions = np.arange(
+            1,
+            len(data_groups) + 1
+        )
+    
+        # Reproducible jitter
+        rng = np.random.default_rng(42)
+    
+        # =========================================================
+        # VIOLIN PLOT
+        # =========================================================
+        if plot_type == "violin":
+    
+            for position, values, colour in zip(
+                positions,
+                data_groups,
+                colours
+            ):
+    
+                # Only calculate KDE-based violin when valid
+                if len(values) >= 2 and np.ptp(values) > 0:
+    
+                    violin = ax.violinplot(
+                        [values],
+                        positions=[position],
+                        widths=0.65,
+                        showmeans=False,
+                        showmedians=False,
+                        showextrema=False
+                    )
+    
+                    for body in violin['bodies']:
+                        body.set_facecolor(colour)
+                        body.set_edgecolor('black')
+                        body.set_alpha(0.35)
+                        body.set_linewidth(0.8)
+    
+                # Individual trajectory jitter
+                jitter = rng.uniform(
+                    -0.13,
+                    0.13,
+                    size=len(values)
+                )
+    
+                ax.scatter(
+                    np.full(len(values), position) + jitter,
+                    values,
+                    s=14,
+                    alpha=0.4,
+                    color=colour,
+                    edgecolors='none',
+                    zorder=3
+                )
+    
+                # Median marker
+                median = np.median(values)
+    
+                ax.scatter(
+                    position,
+                    median,
+                    marker='_',
+                    s=300,
+                    linewidths=3,
+                    color='black',
+                    zorder=5
+                )
+    
+            ax.set_title(
+                "Diffusion Coefficient Jitter Violin Plot",
+                fontsize=12
+            )
+    
+        # =========================================================
+        # BOXPLOT
+        # =========================================================
+        elif plot_type == "boxplot":
+    
+            box = ax.boxplot(
+                data_groups,
+                positions=positions,
+                widths=0.45,
+                patch_artist=True,
+                showfliers=False,
+                showmeans=False,
+                medianprops={
+                    'color': 'black',
+                    'linewidth': 2
+                },
+                whiskerprops={
+                    'color': 'black',
+                    'linewidth': 1
+                },
+                capprops={
+                    'color': 'black',
+                    'linewidth': 1
+                }
+            )
+    
+            for patch, colour in zip(
+                box['boxes'],
+                colours
+            ):
+    
+                patch.set_facecolor(colour)
+                patch.set_alpha(0.35)
+                patch.set_edgecolor('black')
+    
+            for position, values, colour in zip(
+                positions,
+                data_groups,
+                colours
+            ):
+    
+                jitter = rng.uniform(
+                    -0.16,
+                    0.16,
+                    size=len(values)
+                )
+    
+                ax.scatter(
+                    np.full(len(values), position) + jitter,
+                    values,
+                    s=14,
+                    alpha=0.4,
+                    color=colour,
+                    edgecolors='none',
+                    zorder=3
+                )
+    
+            ax.set_title(
+                "Diffusion Coefficient Jitter Boxplot",
+                fontsize=12
+            )
+    
+        # ---------------------------------------------------------
+        # Shared axis formatting
+        # ---------------------------------------------------------
+        ax.set_ylabel(
+            "Diffusion Coefficient (μm²/s)",
+            fontsize=11
+        )
+    
+        ax.set_xticks(positions)
+    
+        ax.set_xticklabels([
+            f"{label}\n(n={len(values)})"
+            for label, values in zip(labels, data_groups)
+        ], fontsize=10)
+    
+        ax.set_xlim(
+            0.3,
+            len(data_groups) + 0.7
+        )
+    
+        # Automatic Y limits
+        all_values = np.concatenate(data_groups)
+    
+        data_min = float(np.min(all_values))
+        data_max = float(np.max(all_values))
+    
+        data_range = data_max - data_min
+    
+        padding = (
+            0.08 * data_range
+            if data_range > 0
+            else max(abs(data_max) * 0.08, 0.01)
+        )
+    
+        ax.set_ylim(
+            data_min - padding,
+            data_max + padding
+        )
+    
+        ax.grid(False)
+    
+        self.diff_canvas.fig.tight_layout(
+            pad=2.0
+        )
+    
+        self.diff_canvas.draw_idle()
 
     def plot_jump_distance_histogram(self, summary_df):
         ax = self.jump_canvas.axes

@@ -761,6 +761,31 @@ class SingleFieldInspectorTab(QWidget):
                 med = float(np.median(d))
                 ax.plot([p - 0.18, p + 0.18], [med, med], color='#1a1a1a', linewidth=1.6, zorder=4)
 
+        # Overlay individual trajectory measurements with horizontal jitter
+        rng = np.random.default_rng(42)
+        
+        for i, (p, d) in enumerate(zip(positions, violin_data)):
+        
+            is_selected = (
+                highlight_active
+                and valid_fields[i] == selected_field
+            )
+        
+            color = '#d95f02' if is_selected else '#008080'
+        
+            # Random horizontal displacement around each violin centre
+            jitter = rng.uniform(-0.22, 0.22, size=len(d))
+        
+            ax.scatter(
+                p + jitter,
+                d,
+                s=12,
+                color=color,
+                alpha=0.45,
+                edgecolors='none',
+                zorder=3
+            )
+
         # Display field name and N track count directly underneath each violin
         x_labels = [f"{name}\n(N={n})" for name, n in zip(valid_fields, track_counts)]
         ax.set_xticks(positions)

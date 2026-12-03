@@ -497,7 +497,7 @@ class FociTrackerTab(QWidget):
     """Condensate / Foci Tracker & Mask Registration tab for ResultsViewerTab."""
 
     METHODS = [
-        "First N Frames of Tracking (Sci. Adv. 2021)",
+        "First N Frames of Tracking",
         "1D Gaussian Line-Profile Fit (Centerline CSV)",
         "PySTACHIO Spot Detection",
         "Otsu Thresholding",
