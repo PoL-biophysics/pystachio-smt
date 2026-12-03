@@ -8,6 +8,7 @@ import pandas as pd
 from PIL import Image
 from scipy import ndimage, interpolate
 from scipy.stats import gaussian_kde
+from scipy.optimize import curve_fit
 import scipy.io as sio
 
 try:
@@ -77,6 +78,7 @@ class CellAnalyserTab(QWidget):
         ("Heatmap: Diffusion Coeff (D)", "diffusion"),
         ("Heatmap: Jump Distance (r)", "jump"),
         ("Line Profiles (Longitudinal / Transverse)", "profiles"),
+        ("Heatmap: Condensate-Aligned Intensity", "aligned"),
         ("Cell Features (Length, Width, Angle, Area & Fit Error)", "morphology"),
     ]
 
@@ -112,6 +114,7 @@ class CellAnalyserTab(QWidget):
             'diffusion': False,
             'jump': False,
             'profiles': False,
+            'aligned': False,
             'morphology': False,
         }
 
@@ -229,6 +232,12 @@ class CellAnalyserTab(QWidget):
             "Regenerate only the Line Profiles using current channel/axis filters"
         )
 
+        self.chk_plot_aligned = QCheckBox("Heatmap: Condensate-Aligned Intensity")
+        self.chk_plot_aligned.setChecked(False)
+        row_aligned, self.btn_regen_aligned = self._make_plot_check_row(
+            self.chk_plot_aligned, 'aligned',
+            "Regenerate aligned heatmaps and line profiles using the selected fitting channel"
+        )
         self.chk_plot_morphology = QCheckBox("Cell Features (Length, Width, Angle, Area & Error)")
         self.chk_plot_morphology.setChecked(False)
         row_morph, self.btn_regen_morphology = self._make_plot_check_row(
@@ -242,6 +251,7 @@ class CellAnalyserTab(QWidget):
             'diffusion': self.btn_regen_diff,
             'jump': self.btn_regen_jump,
             'profiles': self.btn_regen_profiles,
+            'aligned': self.btn_regen_aligned,
             'morphology': self.btn_regen_morphology,
         }
 
@@ -249,6 +259,7 @@ class CellAnalyserTab(QWidget):
         opt_layout.addRow(row_diff)
         opt_layout.addRow(row_jump)
         opt_layout.addRow(row_prof)
+        opt_layout.addRow(row_aligned)
         opt_layout.addRow(row_morph)
 
         sel_btn_row = QHBoxLayout()
@@ -288,14 +299,14 @@ class CellAnalyserTab(QWidget):
             "or raw segmentation masks (all_cells_mask.tif / single_cell_mask*.tif)"
         )
         self.combo_mask_source.currentIndexChanged.connect(
-            lambda _i: self._mark_plots_stale(['records', 'intensity', 'profiles', 'morphology'])
+            lambda _i: self._mark_plots_stale(['records', 'intensity', 'profiles', 'aligned', 'morphology'])
         )
         opt_layout.addRow("Cell Mask Source:", self.combo_mask_source)
 
         self.chk_use_tmat_for_r = QCheckBox("Align Right Channel via transformation_matrix.npy")
         self.chk_use_tmat_for_r.setChecked(True)
         self.chk_use_tmat_for_r.stateChanged.connect(
-            lambda _s: self._mark_plots_stale(['intensity', 'diffusion', 'jump', 'profiles'])
+            lambda _s: self._mark_plots_stale(['intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned'])
         )
         opt_layout.addRow(self.chk_use_tmat_for_r)
 
@@ -310,7 +321,7 @@ class CellAnalyserTab(QWidget):
             "Spatial grid step relative to configured pixel size (1.0 × px = exact camera pixel size)"
         )
         self.spin_bin_px_scale.valueChanged.connect(
-            lambda _v: self._mark_plots_stale(['intensity', 'diffusion', 'jump'])
+            lambda _v: self._mark_plots_stale(['intensity', 'diffusion', 'jump', 'aligned'])
         )
         opt_layout.addRow("Heatmap Bin Step:", self.spin_bin_px_scale)
 
@@ -322,7 +333,7 @@ class CellAnalyserTab(QWidget):
         self.chk_norm_cell_intensity = QCheckBox("Normalize Intensity per Cell (Mean = 1)")
         self.chk_norm_cell_intensity.setChecked(False)
         self.chk_norm_cell_intensity.stateChanged.connect(
-            lambda _s: self._mark_plots_stale(['intensity'])
+            lambda _s: self._mark_plots_stale(['intensity', 'aligned'])
         )
         opt_layout.addRow(self.chk_norm_cell_intensity)
 
@@ -331,7 +342,7 @@ class CellAnalyserTab(QWidget):
         self.chk_mask_outside_capsule.stateChanged.connect(self._redraw_from_cache)
         opt_layout.addRow(self.chk_mask_outside_capsule)
 
-        self.chk_show_grid = QCheckBox("Show Pixel Grid Lines (Paper Style)")
+        self.chk_show_grid = QCheckBox("Show Pixel Grid Lines")
         self.chk_show_grid.setChecked(True)
         self.chk_show_grid.stateChanged.connect(self._redraw_from_cache)
         opt_layout.addRow(self.chk_show_grid)
@@ -390,6 +401,42 @@ class CellAnalyserTab(QWidget):
         ])
         self.combo_profile_norm.currentIndexChanged.connect(self._redraw_from_cache)
         opt_layout.addRow("Profile Scaling:", self.combo_profile_norm)
+        # Condensate alignment uses one reference channel for both channel images.
+        self.combo_align_fit_channel = NoScrollComboBox()
+        self.combo_align_fit_channel.addItems(["Left Channel (L)", "Right Channel (R)"])
+        self.combo_align_fit_channel.currentIndexChanged.connect(
+            lambda _i: self._mark_plots_stale(['aligned'])
+        )
+        opt_layout.addRow("Alignment Fit Channel:", self.combo_align_fit_channel)
+        self.spin_align_r2 = NoScrollDoubleSpinBox()
+        self.spin_align_r2.setRange(0.0, 1.0)
+        self.spin_align_r2.setDecimals(2)
+        self.spin_align_r2.setSingleStep(0.05)
+        self.spin_align_r2.setValue(0.70)
+        opt_layout.addRow("Alignment Min Gaussian R²:", self.spin_align_r2)
+        self.spin_align_snr = NoScrollDoubleSpinBox()
+        self.spin_align_snr.setRange(0.0, 100.0)
+        self.spin_align_snr.setDecimals(1)
+        self.spin_align_snr.setSingleStep(0.5)
+        self.spin_align_snr.setValue(3.0)
+        opt_layout.addRow("Alignment Min Peak SNR:", self.spin_align_snr)
+        self.spin_align_sigma_min = NoScrollDoubleSpinBox()
+        self.spin_align_sigma_min.setRange(0.001, 2.0)
+        self.spin_align_sigma_min.setDecimals(3)
+        self.spin_align_sigma_min.setSingleStep(0.01)
+        self.spin_align_sigma_min.setValue(0.05)
+        self.spin_align_sigma_min.setSuffix(" µm")
+        opt_layout.addRow("Alignment Min Gaussian σ:", self.spin_align_sigma_min)
+        self.spin_align_sigma_max = NoScrollDoubleSpinBox()
+        self.spin_align_sigma_max.setRange(0.001, 5.0)
+        self.spin_align_sigma_max.setDecimals(3)
+        self.spin_align_sigma_max.setSingleStep(0.05)
+        self.spin_align_sigma_max.setValue(0.35)
+        self.spin_align_sigma_max.setSuffix(" µm")
+        opt_layout.addRow("Alignment Max Gaussian σ:", self.spin_align_sigma_max)
+        for widget in (self.spin_align_r2, self.spin_align_snr,
+                       self.spin_align_sigma_min, self.spin_align_sigma_max):
+            widget.valueChanged.connect(lambda _v: self._mark_plots_stale(['aligned']))
 
         self.spin_min_cell_len = NoScrollDoubleSpinBox()
         self.spin_min_cell_len.setDecimals(2)
@@ -399,7 +446,7 @@ class CellAnalyserTab(QWidget):
         self.spin_min_cell_len.setSpecialValueText("Off")
         self.spin_min_cell_len.setSuffix(" μm")
         self.spin_min_cell_len.valueChanged.connect(
-            lambda _v: self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'profiles', 'morphology'])
+            lambda _v: self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
         )
 
         self.spin_max_cell_len = NoScrollDoubleSpinBox()
@@ -410,7 +457,7 @@ class CellAnalyserTab(QWidget):
         self.spin_max_cell_len.setSpecialValueText("Off")
         self.spin_max_cell_len.setSuffix(" μm")
         self.spin_max_cell_len.valueChanged.connect(
-            lambda _v: self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'profiles', 'morphology'])
+            lambda _v: self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
         )
 
         opt_layout.addRow("Min Cell Length:", self.spin_min_cell_len)
@@ -446,6 +493,7 @@ class CellAnalyserTab(QWidget):
             'diffusion': self.chk_plot_heatmap_diff,
             'jump': self.chk_plot_heatmap_jump,
             'profiles': self.chk_plot_line_profiles,
+            'aligned': self.chk_plot_aligned,
             'morphology': self.chk_plot_morphology,
         }
         if view_key in chk_map and not chk_map[view_key].isChecked():
@@ -485,6 +533,7 @@ class CellAnalyserTab(QWidget):
             'diffusion': self.chk_plot_heatmap_diff.isChecked() or active_view == 'diffusion',
             'jump': self.chk_plot_heatmap_jump.isChecked() or active_view == 'jump',
             'profiles': self.chk_plot_line_profiles.isChecked() or active_view == 'profiles',
+            'aligned': self.chk_plot_aligned.isChecked() or active_view == 'aligned',
             'morphology': self.chk_plot_morphology.isChecked() or active_view == 'morphology',
         }
         for key, btn in self._regen_buttons.items():
@@ -506,13 +555,16 @@ class CellAnalyserTab(QWidget):
         missing_any = False
 
         if cache.get('want_int') and not needed_channels.issubset(cache.get('int_grids', {}).keys()):
-            self._stale_flags['intensity'] = True
+            self._stale_flags['intensity', 'aligned'] = True
             missing_any = True
         if cache.get('want_diff') and not needed_channels.issubset(cache.get('diff_grids', {}).keys()):
             self._stale_flags['diffusion'] = True
             missing_any = True
         if cache.get('want_jump') and not needed_channels.issubset(cache.get('jump_grids', {}).keys()):
             self._stale_flags['jump'] = True
+            missing_any = True
+        if cache.get('want_aligned') and not needed_channels.issubset(cache.get('aligned_grids', {}).keys()):
+            self._stale_flags['aligned'] = True
             missing_any = True
         if cache.get('want_prof'):
             prof_dict = cache.get('prof_dict', {})
@@ -581,7 +633,7 @@ class CellAnalyserTab(QWidget):
                 idx = parent_fs.findText(field_text)
                 if idx >= 0 and parent_fs.currentIndex() != idx:
                     parent_fs.setCurrentIndex(idx)
-                    self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'profiles', 'morphology'])
+                    self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
                     return
 
         self.on_parent_data_updated()
@@ -596,6 +648,7 @@ class CellAnalyserTab(QWidget):
             self.chk_plot_heatmap_diff,
             self.chk_plot_heatmap_jump,
             self.chk_plot_line_profiles,
+            self.chk_plot_aligned,
             self.chk_plot_morphology,
         ):
             chk.setChecked(checked)
@@ -727,7 +780,7 @@ class CellAnalyserTab(QWidget):
             for _, _, r_dir in active_fields
         )
         if self._has_generated:
-            self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'profiles', 'morphology'])
+            self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
 
         stale_note = " (Filters updated — click '↻ Regen*' or 'Generate Selected Plot(s)')" if self._has_generated else ""
         self.lbl_cell_count_banner.setText(
@@ -1737,6 +1790,227 @@ class CellAnalyserTab(QWidget):
             avg_grid = np.nanmean(stack, axis=0)
         return avg_grid, len(per_cell_grids)
 
+    @staticmethod
+    def _aligned_gaussian(x, amplitude, centre, sigma, baseline):
+        return baseline + amplitude * np.exp(-0.5 * ((x - centre) / sigma) ** 2)
+
+    def _fit_aligned_peak(self, x, y):
+        valid = np.isfinite(y) & np.isfinite(x)
+        if np.count_nonzero(valid) < 8:
+            return None
+        x, y = x[valid], y[valid]
+        if np.ptp(y) <= 0 or np.ptp(x) <= 0:
+            return None
+        min_sig = self.spin_align_sigma_min.value()
+        max_sig = self.spin_align_sigma_max.value()
+        if max_sig <= min_sig:
+            return None
+        search = (x >= 0.05 * x[-1]) & (x <= 0.90 * x[-1])
+        if np.count_nonzero(search) < 3:
+            return None
+        baseline = float(np.percentile(y, 20))
+        peak = int(np.flatnonzero(search)[np.argmax(y[search])])
+        amp = float(y[peak] - baseline)
+        if amp <= 0:
+            return None
+        try:
+            popt, _ = curve_fit(
+                self._aligned_gaussian, x, y,
+                p0=[amp, float(x[peak]), np.clip(0.12, min_sig, max_sig), baseline],
+                bounds=([0.0, 0.05 * x[-1], min_sig, -np.inf],
+                        [np.inf, 0.90 * x[-1], max_sig, np.inf]),
+                maxfev=3000,
+            )
+        except (ValueError, RuntimeError, FloatingPointError):
+            return None
+        fitted = self._aligned_gaussian(x, *popt)
+        ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+        if ss_tot <= 0:
+            return None
+        r2 = 1.0 - float(np.sum((y - fitted) ** 2)) / ss_tot
+        residual = y - fitted
+        noise = max(1.4826 * float(np.median(np.abs(residual - np.median(residual)))), 1e-9)
+        snr = float(popt[0]) / noise
+        if not np.isfinite(r2) or not np.isfinite(snr):
+            return None
+        if r2 < self.spin_align_r2.value() or snr < self.spin_align_snr.value():
+            return None
+        return float(popt[1])
+
+    def _sample_aligned_cell_half(self, image, rec, pole, x_um, y_um, pixel_size, channel):
+        """Sample one pole-to-midcell half in physical coordinates, in canonical L space."""
+        theta = np.radians(rec['angle_deg'])
+        along = pole * (0.5 * rec['length_um'] - x_um[None, :]) / pixel_size
+        transverse = y_um[:, None] / pixel_size
+        xx = rec['cx'] + along * np.cos(theta) - transverse * np.sin(theta)
+        yy = rec['cy'] + along * np.sin(theta) + transverse * np.cos(theta)
+        r = 0.5 * rec['width_um']
+        cylinder = max(0.0, 0.5 * rec['length_um'] - r)
+        u_um = along * pixel_size
+        inside = (np.maximum(np.abs(u_um) - cylinder, 0.0) ** 2
+                  + (transverse * pixel_size) ** 2) <= r ** 2
+        if channel == "Right Channel (R)" and self.chk_use_tmat_for_r.isChecked():
+            tmat = rec.get('tmat')
+            if tmat is None:
+                return None
+            matrix = np.asarray(tmat, dtype=float)
+            if matrix.shape == (2, 3):
+                matrix = np.vstack([matrix, [0.0, 0.0, 1.0]])
+            if matrix.shape != (3, 3):
+                return None
+            pts = matrix @ np.vstack([xx.ravel(), yy.ravel(), np.ones(xx.size)])
+            if np.any(np.abs(pts[2]) < 1e-12):
+                return None
+            xx = (pts[0] / pts[2]).reshape(xx.shape)
+            yy = (pts[1] / pts[2]).reshape(yy.shape)
+        h, w = image.shape
+        in_image = (xx >= 0) & (xx <= w - 1) & (yy >= 0) & (yy <= h - 1)
+        sampled = ndimage.map_coordinates(image, [yy, xx], order=1,
+                                          mode='constant', cval=0.0)
+        return np.where(inside & in_image & (x_um[None, :] >= 0)
+                        & (x_um[None, :] <= 0.5 * rec['length_um']), sampled, np.nan)
+
+    def _compute_aligned_heatmaps(self, records, grid_info, progress_dlg=None):
+        """Fit one reference channel and apply identical shifts to both channels."""
+        fit_channel = self.combo_align_fit_channel.currentText()
+        channels = ["Left Channel (L)", "Right Channel (R)"]
+        step = grid_info['bin_step_um']
+        max_half = max(r['length_um'] for r in records) / 2.0
+        extent = max(step * 8, min(max_half, grid_info['mean_len_um'] / 2.0))
+        x_relative = np.arange(-extent, extent + step * 0.5, step)
+        max_width = grid_info['mean_wid_um'] / 2.0
+        y_relative = np.arange(-max_width, max_width + step * 0.5, step)
+        # A separate pole-to-midcell sample is used for fitting each half.
+        stacks = {ch: [] for ch in channels}
+        profiles = {ch: [] for ch in channels}
+        stats = {'total_halves': 0, 'accepted_halves': 0,
+                 'rejected_halves': 0, 'missing_reference': 0}
+        img_cache = {}
+        pixel_size = grid_info['pixel_size']
+        for idx, rec in enumerate(records):
+            if progress_dlg is not None and idx % 20 == 0:
+                if progress_dlg.wasCanceled():
+                    return None
+                progress_dlg.setLabelText(f"Aligning condensates ({idx + 1}/{len(records)} cells)...")
+                QApplication.processEvents()
+            paths = {"Left Channel (L)": rec.get('l_avg_path'),
+                     "Right Channel (R)": rec.get('r_avg_path')}
+            images = {}
+            for ch in channels:
+                path = paths[ch]
+                if path and path not in img_cache:
+                    img_cache[path] = self._load_2d_image(path)
+                images[ch] = img_cache.get(path) if path else None
+            if images[fit_channel] is None:
+                stats['missing_reference'] += 2
+                continue
+            half_length = rec['length_um'] / 2.0
+            x_fit = np.arange(step / 2.0, half_length, step)
+            if len(x_fit) < 8:
+                continue
+            for pole in (-1, 1):
+                stats['total_halves'] += 1
+                ref_grid = self._sample_aligned_cell_half(
+                    images[fit_channel], rec, pole, x_fit, y_relative,
+                    pixel_size, fit_channel,
+                )
+                if ref_grid is None:
+                    stats['rejected_halves'] += 1
+                    continue
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', category=RuntimeWarning)
+                    ref_profile = np.nanmean(ref_grid, axis=0)
+                centre = self._fit_aligned_peak(x_fit, ref_profile)
+                if centre is None:
+                    stats['rejected_halves'] += 1
+                    continue
+                # Same fitted centre is applied to both channels; x=0 is the peak.
+                sample_x = centre + x_relative
+                accepted_any = False
+                for ch in channels:
+                    if images[ch] is None:
+                        continue
+                    grid = self._sample_aligned_cell_half(
+                        images[ch], rec, pole, sample_x, y_relative,
+                        pixel_size, ch,
+                    )
+                    if grid is None or not np.any(np.isfinite(grid)):
+                        continue
+                    if self.chk_norm_cell_intensity.isChecked():
+                        norm = np.nanmean(grid)
+                        if np.isfinite(norm) and norm > 0:
+                            grid = grid / norm
+                    stacks[ch].append(grid)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter('ignore', category=RuntimeWarning)
+                        profiles[ch].append(np.nanmean(grid, axis=0))
+                    accepted_any = True
+                if accepted_any:
+                    stats['accepted_halves'] += 1
+                else:
+                    stats['rejected_halves'] += 1
+        averages = {}
+        for ch in channels:
+            if stacks[ch]:
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', category=RuntimeWarning)
+                    averages[ch] = np.nanmean(np.stack(stacks[ch]), axis=0)
+            else:
+                averages[ch] = None
+        return {'grids': averages, 'profiles': profiles, 'x': x_relative,
+                'y': y_relative, 'stats': stats, 'fit_channel': fit_channel}
+
+    def _render_aligned_channel(self, ax_heat, ax_profile, result, channel):
+        grid = result['grids'].get(channel)
+        curves = result['profiles'].get(channel, [])
+        x, y = result['x'], result['y']
+        short = 'L' if 'Left' in channel else 'R'
+        color = '#008080' if short == 'L' else '#D81B60'
+        if grid is None or not np.any(np.isfinite(grid)):
+            for ax in (ax_heat, ax_profile):
+                ax.text(0.5, 0.5, 'No aligned data for this channel',
+                        ha='center', va='center', transform=ax.transAxes)
+            return
+        cmap = matplotlib.colormaps.get_cmap(self.combo_cmap.currentText()).copy()
+        cmap.set_bad('#f4f4f4')
+        step = float(np.median(np.diff(x)))
+        dy = float(np.median(np.diff(y)))
+        im = ax_heat.imshow(grid, origin='lower', aspect='equal', cmap=cmap,
+                            interpolation='nearest',
+                            extent=[x[0] - step / 2, x[-1] + step / 2,
+                                    y[0] - dy / 2, y[-1] + dy / 2])
+        self.canvas.fig.colorbar(im, ax=ax_heat, fraction=0.046, pad=0.03)
+        ax_heat.axvline(0, color='white', linestyle='--', linewidth=1)
+        ax_heat.set_title(f'Condensate-Aligned Intensity [{short}] (n={len(curves)} halves)')
+        ax_heat.set_xlabel('Distance from fitted condensate (µm)')
+        ax_heat.set_ylabel('Cell Short Axis (µm)')
+        mat = np.asarray(curves, dtype=float)
+        mode = self.combo_profile_norm.currentText()
+        if mode == 'Mean-Normalized (I / <I>)':
+            means = np.nanmean(mat, axis=1, keepdims=True)
+            mat = mat / np.where(means > 0, means, 1.0)
+            label = 'Mean-Normalized Intensity'
+        elif mode == 'Min-Max Normalized [0–1]':
+            mins = np.nanmin(mat, axis=1, keepdims=True)
+            spans = np.nanmax(mat, axis=1, keepdims=True) - mins
+            mat = (mat - mins) / np.where(spans > 0, spans, 1.0)
+            label = 'Min-Max Normalized Intensity'
+        else:
+            label = 'Intensity (a.u.)'
+        for row in mat:
+            ax_profile.plot(x, row, color=color, alpha=0.18, linewidth=0.8)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', category=RuntimeWarning)
+            mean = np.nanmean(mat, axis=0)
+            sd = np.nanstd(mat, axis=0)
+        ax_profile.plot(x, mean, color=color, linewidth=2.3, label=f'Mean (n={len(mat)} halves)')
+        ax_profile.fill_between(x, mean - sd, mean + sd, color=color, alpha=0.22, label='±1 SD')
+        ax_profile.axvline(0, color='black', linestyle='--', linewidth=1)
+        ax_profile.set_title(f'Condensate-Aligned Line Profiles [{short}]')
+        ax_profile.set_xlabel('Distance from fitted condensate (µm)')
+        ax_profile.set_ylabel(label)
+        ax_profile.legend(loc='upper right', fontsize=8)
+
     def _compute_track_heatmaps(self, records, grid_info, channel: str, want_diff: bool, want_jump: bool, progress_dlg=None):
         """Computes cell-averaged Diffusion Coefficient (D) and Jump Distance (r) heatmaps for one channel."""
         if self.parent is None or not hasattr(self.parent, 'trajectories_df') or self.parent.trajectories_df.empty:
@@ -1930,6 +2204,14 @@ class CellAnalyserTab(QWidget):
             n_j = cache.get('jump_grids', {}).get(ch, (None, 0))[1]
             hm_lines.append(f"<b>{short}:</b> Int={n_i}, D={n_d}, Jump={n_j}")
 
+        aligned = cache.get('aligned_result')
+        if aligned is not None:
+            st = aligned['stats']
+            hm_lines.append(
+                f"<b>Aligned (fit {aligned['fit_channel']}):</b> "
+                f"{st['accepted_halves']}/{st['total_halves']} halves accepted "
+                f"({st['rejected_halves']} rejected, {st['missing_reference']} missing reference)"
+            )
         area_str = f"{np.mean(areas):.2f} ± {np.std(areas):.2f} μm²" if areas.size > 0 else "N/A"
         err_str = f"{np.mean(errors):.2f} ± {np.std(errors):.2f} nm" if errors.size > 0 else "N/A"
 
@@ -1957,6 +2239,7 @@ class CellAnalyserTab(QWidget):
         want_jump = self.chk_plot_heatmap_jump.isChecked() or (active_view == 'jump')
         want_prof = self.chk_plot_line_profiles.isChecked() or (active_view == 'profiles')
         want_morph = self.chk_plot_morphology.isChecked() or (active_view == 'morphology')
+        want_aligned = self.chk_plot_aligned.isChecked() or (active_view == 'aligned')
 
         # Ensure the active view checkbox reflects what was generated
         chk_map = {
@@ -1964,6 +2247,7 @@ class CellAnalyserTab(QWidget):
             'diffusion': self.chk_plot_heatmap_diff,
             'jump': self.chk_plot_heatmap_jump,
             'profiles': self.chk_plot_line_profiles,
+            'aligned': self.chk_plot_aligned,
             'morphology': self.chk_plot_morphology,
         }
         if active_view in chk_map and not chk_map[active_view].isChecked():
@@ -2013,6 +2297,9 @@ class CellAnalyserTab(QWidget):
             if want_prof and not progress.wasCanceled():
                 x_prof, prof_dict = self._collect_channel_line_profiles(records, channels, progress_dlg=progress)
 
+            aligned_result = None
+            if want_aligned and not progress.wasCanceled():
+                aligned_result = self._compute_aligned_heatmaps(records, grid_info, progress_dlg=progress)
             self._cached_results = {
                 'records': records,
                 'grid_info': grid_info,
@@ -2026,9 +2313,12 @@ class CellAnalyserTab(QWidget):
                 'x_prof': x_prof,
                 'prof_dict': prof_dict,
                 'want_morph': want_morph,
+                'want_aligned': want_aligned,
+                'aligned_result': aligned_result,
+                'aligned_grids': aligned_result['grids'] if aligned_result else {},
             }
             self._has_generated = True
-            self._clear_stale_flags(['records', 'intensity', 'diffusion', 'jump', 'profiles', 'morphology'])
+            self._clear_stale_flags(['records', 'intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
 
             self._update_stats_label()
             self._redraw_from_cache()
@@ -2044,6 +2334,7 @@ class CellAnalyserTab(QWidget):
             'diffusion': self.chk_plot_heatmap_diff,
             'jump': self.chk_plot_heatmap_jump,
             'profiles': self.chk_plot_line_profiles,
+            'aligned': self.chk_plot_aligned,
             'morphology': self.chk_plot_morphology,
         }
         if plot_key in chk_map and not chk_map[plot_key].isChecked():
@@ -2081,7 +2372,7 @@ class CellAnalyserTab(QWidget):
                     return
 
                 if self._has_generated:
-                    other_keys = [k for k in ('intensity', 'diffusion', 'jump', 'profiles', 'morphology') if k != plot_key]
+                    other_keys = [k for k in ('intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology') if k != plot_key]
                     for k in other_keys:
                         self._stale_flags[k] = True
                 self._stale_flags['records'] = False
@@ -2105,6 +2396,9 @@ class CellAnalyserTab(QWidget):
                     'x_prof': None,
                     'prof_dict': {},
                     'want_morph': self.chk_plot_morphology.isChecked(),
+                    'want_aligned': self.chk_plot_aligned.isChecked(),
+                    'aligned_result': None,
+                    'aligned_grids': {},
                 }
             else:
                 self._cached_results['records'] = records
@@ -2114,6 +2408,7 @@ class CellAnalyserTab(QWidget):
                 self._cached_results['want_jump'] = self.chk_plot_heatmap_jump.isChecked()
                 self._cached_results['want_prof'] = self.chk_plot_line_profiles.isChecked()
                 self._cached_results['want_morph'] = self.chk_plot_morphology.isChecked()
+                self._cached_results['want_aligned'] = self.chk_plot_aligned.isChecked()
 
             if plot_key == 'intensity' and not progress.wasCanceled():
                 int_grids = {}
@@ -2150,6 +2445,11 @@ class CellAnalyserTab(QWidget):
                 self._cached_results['x_prof'] = x_prof
                 self._cached_results['prof_dict'] = prof_dict
 
+            elif plot_key == 'aligned' and not progress.wasCanceled():
+                result = self._compute_aligned_heatmaps(records, grid_info, progress_dlg=progress)
+                if result is not None:
+                    self._cached_results['aligned_result'] = result
+                    self._cached_results['aligned_grids'] = result['grids']
             elif plot_key == 'morphology':
                 pass
 
@@ -2239,6 +2539,26 @@ class CellAnalyserTab(QWidget):
                     fig, gs, cache.get('x_prof'), cache.get('prof_dict', {}), channels, row_idx=1, half_mode=True
                 )
 
+        elif view_mode == "aligned":
+            result = cache.get('aligned_result')
+            if result is None:
+                self._draw_placeholder(
+                    "Condensate-aligned heatmaps have not been generated yet.\n"
+                    "Click 'Generate Selected Plot(s)' or the aligned '↻ Regen' button."
+                )
+                return
+            n_cols = len(channels)
+            total_width_in = max(6.8, n_cols * 5.2)
+            total_height_in = 9.0
+            dpi = fig.dpi or 100
+            self.canvas.setMinimumSize(int(total_width_in * dpi), int(total_height_in * dpi))
+            fig.set_size_inches(total_width_in, total_height_in, forward=True)
+            gs = fig.add_gridspec(2, n_cols)
+            for c_idx, ch_name in enumerate(channels):
+                self._render_aligned_channel(
+                    fig.add_subplot(gs[0, c_idx]), fig.add_subplot(gs[1, c_idx]),
+                    result, ch_name,
+                )
         elif view_mode == "morphology":
             if not cache.get('want_morph'):
                 self._draw_placeholder(
