@@ -365,7 +365,7 @@ class CellAnalyserTab(QWidget):
         self.spin_d_band_min.setSpecialValueText("Off")
         self.spin_d_band_min.setSuffix(" μm²/s")
         self.spin_d_band_min.valueChanged.connect(
-            lambda _v: self._mark_plots_stale(['diffusion', 'jump'])
+            lambda _v: self._mark_plots_stale(['diffusion', 'jump', 'aligned'])
         )
 
         self.spin_d_band_max = NoScrollDoubleSpinBox()
@@ -376,7 +376,7 @@ class CellAnalyserTab(QWidget):
         self.spin_d_band_max.setSpecialValueText("Off")
         self.spin_d_band_max.setSuffix(" μm²/s")
         self.spin_d_band_max.valueChanged.connect(
-            lambda _v: self._mark_plots_stale(['diffusion', 'jump'])
+            lambda _v: self._mark_plots_stale(['diffusion', 'jump', 'aligned'])
         )
 
         opt_layout.addRow("Heatmap Min D:", self.spin_d_band_min)
@@ -408,6 +408,14 @@ class CellAnalyserTab(QWidget):
             lambda _i: self._mark_plots_stale(['aligned'])
         )
         opt_layout.addRow("Alignment Fit Channel:", self.combo_align_fit_channel)
+        self.combo_aligned_colour_by = NoScrollComboBox()
+        self.combo_aligned_colour_by.addItems([
+            "Intensity (a.u.)",
+            "Diffusion Coefficient (µm²/s)",
+            "Jump Distance (µm)",
+        ])
+        self.combo_aligned_colour_by.currentIndexChanged.connect(self._on_aligned_colour_changed)
+        opt_layout.addRow("Aligned Plot Colour By:", self.combo_aligned_colour_by)
         self.spin_align_r2 = NoScrollDoubleSpinBox()
         self.spin_align_r2.setRange(0.0, 1.0)
         self.spin_align_r2.setDecimals(2)
@@ -501,6 +509,13 @@ class CellAnalyserTab(QWidget):
 
         if self._has_generated and self._cached_results:
             self._redraw_from_cache()
+
+    def _on_aligned_colour_changed(self, _index):
+        if not self._has_generated or not self._cached_results:
+            return
+        if self._cached_results.get('aligned_result') is not None:
+            self._ensure_aligned_measurement()
+        self._redraw_from_cache()
 
     def _active_channels_list(self):
         """Returns list of channel names to compute/display based on combo_heatmap_channel."""
@@ -1887,6 +1902,7 @@ class CellAnalyserTab(QWidget):
                  'rejected_halves': 0, 'missing_reference': 0}
         img_cache = {}
         pixel_size = grid_info['pixel_size']
+        fitted_centres = []
         for idx, rec in enumerate(records):
             if progress_dlg is not None and idx % 20 == 0:
                 if progress_dlg.wasCanceled():
@@ -1926,6 +1942,7 @@ class CellAnalyserTab(QWidget):
                     continue
                 # Same fitted centre is applied to both channels; x=0 is the peak.
                 sample_x = centre + x_relative
+                fitted_centres.append((idx, pole, centre))
                 accepted_any = False
                 for ch in channels:
                     if images[ch] is None:
@@ -1958,11 +1975,132 @@ class CellAnalyserTab(QWidget):
             else:
                 averages[ch] = None
         return {'grids': averages, 'profiles': profiles, 'x': x_relative,
-                'y': y_relative, 'stats': stats, 'fit_channel': fit_channel}
+                'y': y_relative, 'stats': stats, 'fit_channel': fit_channel,
+                'fitted_centres': fitted_centres, 'measurements': {}}
+
+    def _ensure_aligned_measurement(self):
+        cache = self._cached_results
+        result = cache.get('aligned_result')
+        if result is None:
+            return
+        mode = self.combo_aligned_colour_by.currentIndex()
+        if mode == 0 or mode in result['measurements']:
+            return
+        records = cache['records']
+        pixel_size = cache['grid_info']['pixel_size']
+        lag_n = self.parent.spin_jump_lag.value() if hasattr(self.parent, 'spin_jump_lag') else 1
+        summary = self.parent.get_filtered_summary_df()
+        if summary is None or summary.empty or self.parent.trajectories_df.empty:
+            result['measurements'][mode] = {'grids': {}, 'profiles': {}}
+            return
+        d_min = self.spin_d_band_min.value()
+        d_max = self.spin_d_band_max.value()
+        if d_min > 0:
+            summary = summary[summary['D'] >= d_min]
+        if d_max > 0:
+            summary = summary[summary['D'] <= d_max]
+        trajectories = self.parent.trajectories_df
+        channels = ['Left Channel (L)', 'Right Channel (R)']
+        x_axis, y_axis = result['x'], result['y']
+        dx = float(np.median(np.diff(x_axis)))
+        dy = float(np.median(np.diff(y_axis)))
+        x_edges = np.r_[x_axis - dx / 2, x_axis[-1] + dx / 2]
+        y_edges = np.r_[y_axis - dy / 2, y_axis[-1] + dy / 2]
+        stacks = {ch: [] for ch in channels}
+        curves = {ch: [] for ch in channels}
+        for ch in channels:
+            filtered = summary
+            if 'channel' in filtered.columns:
+                filtered = filtered[filtered['channel'] == ch]
+            if filtered.empty:
+                continue
+            ids = set(filtered['global_track_id'])
+            data = trajectories[trajectories['global_track_id'].isin(ids)].copy()
+            if 'channel' in data.columns:
+                data = data[data['channel'] == ch]
+            if data.empty:
+                continue
+            d_map = dict(zip(filtered['global_track_id'], filtered['D']))
+            field_points = {}
+            for field, fdf in data.groupby('field'):
+                if mode == 1:
+                    xx = fdf['x'].to_numpy(dtype=float)
+                    yy = fdf['y'].to_numpy(dtype=float)
+                    values = np.array([d_map.get(t, np.nan) for t in fdf['global_track_id']], dtype=float)
+                else:
+                    xs, ys, vs = [], [], []
+                    for _, track in fdf.groupby('global_track_id'):
+                        track = track.sort_values('frame')
+                        if len(track) <= lag_n:
+                            continue
+                        frames = track['frame'].to_numpy()
+                        tx = track['x'].to_numpy(dtype=float)
+                        ty = track['y'].to_numpy(dtype=float)
+                        valid = (frames[lag_n:] - frames[:-lag_n]) == lag_n
+                        xs.extend((0.5 * (tx[lag_n:] + tx[:-lag_n]))[valid])
+                        ys.extend((0.5 * (ty[lag_n:] + ty[:-lag_n]))[valid])
+                        vs.extend((np.hypot(tx[lag_n:] - tx[:-lag_n], ty[lag_n:] - ty[:-lag_n]) * pixel_size)[valid])
+                    xx, yy, values = np.asarray(xs), np.asarray(ys), np.asarray(vs)
+                if not len(xx):
+                    continue
+                if ch == 'Right Channel (R)' and self.chk_use_tmat_for_r.isChecked():
+                    tmat, _ = self.parent.find_transformation_matrix(field) if hasattr(self.parent, 'find_transformation_matrix') else (None, None)
+                    if tmat is None:
+                        continue
+                    matrix = np.asarray(tmat, dtype=float)
+                    if matrix.shape == (2, 3):
+                        matrix = np.vstack([matrix, [0.0, 0.0, 1.0]])
+                    if matrix.shape != (3, 3):
+                        continue
+                    try:
+                        inv = np.linalg.inv(matrix)
+                    except np.linalg.LinAlgError:
+                        continue
+                    pts = inv @ np.vstack([xx, yy, np.ones(len(xx))])
+                    valid = np.abs(pts[2]) > 1e-12
+                    xx, yy, values = pts[0, valid] / pts[2, valid], pts[1, valid] / pts[2, valid], values[valid]
+                field_points[field] = (xx, yy, values)
+            for idx, pole, centre in result['fitted_centres']:
+                rec = records[idx]
+                if rec['field'] not in field_points:
+                    continue
+                xx, yy, values = field_points[rec['field']]
+                theta = np.radians(rec['angle_deg'])
+                ddx, ddy = xx - rec['cx'], yy - rec['cy']
+                along = ddx * np.cos(theta) + ddy * np.sin(theta)
+                transverse = -ddx * np.sin(theta) + ddy * np.cos(theta)
+                along_um, transverse_um = along * pixel_size, transverse * pixel_size
+                radius = rec['width_um'] / 2
+                cylinder = max(0.0, rec['length_um'] / 2 - radius)
+                inside = (np.maximum(np.abs(along_um) - cylinder, 0) ** 2 + transverse_um ** 2 <= radius ** 2)
+                from_pole = rec['length_um'] / 2 - pole * along_um
+                aligned_x = from_pole - centre
+                valid = inside & (from_pole >= 0) & (from_pole <= rec['length_um'] / 2) & np.isfinite(values)
+                valid &= (aligned_x >= x_edges[0]) & (aligned_x <= x_edges[-1])
+                valid &= (transverse_um >= y_edges[0]) & (transverse_um <= y_edges[-1])
+                if not np.any(valid):
+                    continue
+                coords = [transverse_um[valid], aligned_x[valid]]
+                sums, _, _ = np.histogram2d(*coords, bins=[y_edges, x_edges], weights=values[valid])
+                counts, _, _ = np.histogram2d(*coords, bins=[y_edges, x_edges])
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    grid = np.where(counts > 0, sums / counts, np.nan)
+                stacks[ch].append(grid)
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', category=RuntimeWarning)
+                    curves[ch].append(np.nanmean(grid, axis=0))
+        averages = {}
+        for ch in channels:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', category=RuntimeWarning)
+                averages[ch] = np.nanmean(np.stack(stacks[ch]), axis=0) if stacks[ch] else None
+        result['measurements'][mode] = {'grids': averages, 'profiles': curves}
 
     def _render_aligned_channel(self, ax_heat, ax_profile, result, channel):
-        grid = result['grids'].get(channel)
-        curves = result['profiles'].get(channel, [])
+        mode_index = self.combo_aligned_colour_by.currentIndex()
+        measurement = result if mode_index == 0 else result['measurements'].get(mode_index, {})
+        grid = measurement.get('grids', {}).get(channel)
+        curves = measurement.get('profiles', {}).get(channel, [])
         x, y = result['x'], result['y']
         short = 'L' if 'Left' in channel else 'R'
         color = '#008080' if short == 'L' else '#D81B60'
@@ -1979,13 +2117,14 @@ class CellAnalyserTab(QWidget):
                             interpolation='nearest',
                             extent=[x[0] - step / 2, x[-1] + step / 2,
                                     y[0] - dy / 2, y[-1] + dy / 2])
-        self.canvas.fig.colorbar(im, ax=ax_heat, fraction=0.046, pad=0.03)
+        colour_label = ['Intensity (a.u.)', 'Diffusion Coefficient (µm²/s)', 'Jump Distance (µm)'][mode_index]
+        self.canvas.fig.colorbar(im, ax=ax_heat, fraction=0.046, pad=0.03).set_label(colour_label)
         ax_heat.axvline(0, color='white', linestyle='--', linewidth=1)
-        ax_heat.set_title(f'Condensate-Aligned Intensity [{short}] (n={len(curves)} halves)')
+        ax_heat.set_title(f'Condensate-Aligned {colour_label} [{short}] (n={len(curves)} halves)')
         ax_heat.set_xlabel('Distance from fitted condensate (µm)')
         ax_heat.set_ylabel('Cell Short Axis (µm)')
         mat = np.asarray(curves, dtype=float)
-        mode = self.combo_profile_norm.currentText()
+        mode = self.combo_profile_norm.currentText() if mode_index == 0 else 'Raw Intensity (a.u.)'
         if mode == 'Mean-Normalized (I / <I>)':
             means = np.nanmean(mat, axis=1, keepdims=True)
             mat = mat / np.where(means > 0, means, 1.0)
@@ -1996,7 +2135,7 @@ class CellAnalyserTab(QWidget):
             mat = (mat - mins) / np.where(spans > 0, spans, 1.0)
             label = 'Min-Max Normalized Intensity'
         else:
-            label = 'Intensity (a.u.)'
+            label = colour_label
         for row in mat:
             ax_profile.plot(x, row, color=color, alpha=0.18, linewidth=0.8)
         with warnings.catch_warnings():
@@ -2006,7 +2145,7 @@ class CellAnalyserTab(QWidget):
         ax_profile.plot(x, mean, color=color, linewidth=2.3, label=f'Mean (n={len(mat)} halves)')
         ax_profile.fill_between(x, mean - sd, mean + sd, color=color, alpha=0.22, label='±1 SD')
         ax_profile.axvline(0, color='black', linestyle='--', linewidth=1)
-        ax_profile.set_title(f'Condensate-Aligned Line Profiles [{short}]')
+        ax_profile.set_title(f'Condensate-Aligned {colour_label} Line Profiles [{short}]')
         ax_profile.set_xlabel('Distance from fitted condensate (µm)')
         ax_profile.set_ylabel(label)
         ax_profile.legend(loc='upper right', fontsize=8)
@@ -2022,9 +2161,7 @@ class CellAnalyserTab(QWidget):
 
         use_tmat = self.chk_use_tmat_for_r.isChecked() and (channel == "Right Channel (R)")
         if 'channel' in summary_df.columns:
-            ch_vals = set(summary_df['channel'].dropna().unique())
-            if len(ch_vals) > 1 or (len(ch_vals) == 1 and channel not in ch_vals and not use_tmat):
-                summary_df = summary_df[summary_df['channel'] == channel]
+            summary_df = summary_df[summary_df['channel'] == channel]
 
         d_min_band = self.spin_d_band_min.value()
         d_max_band = self.spin_d_band_max.value()
@@ -2540,6 +2677,7 @@ class CellAnalyserTab(QWidget):
                 )
 
         elif view_mode == "aligned":
+            self._ensure_aligned_measurement()
             result = cache.get('aligned_result')
             if result is None:
                 self._draw_placeholder(

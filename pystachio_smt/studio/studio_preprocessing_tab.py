@@ -293,52 +293,49 @@ class ClearResultsDialog(QDialog):
     def refresh_scan_list(self):
         self.list_targets.clear()
         base_dir = self.txt_scan_dir.text().strip()
+    
         if not base_dir or not os.path.isdir(base_dir):
             self.lbl_summary.setText("Selected folder does not exist.")
             self.btn_clear.setEnabled(False)
             return
-
+    
         is_preprocess_mode = self.radio_preprocess.isChecked()
+    
         results_folders = self.find_results_folders(
-            base_dir, include_suffixed=not is_preprocess_mode
+            base_dir, include_suffixed=True
         )
-
+    
         if is_preprocess_mode:
-            for folder in results_folders:
-                rel = os.path.relpath(folder, base_dir)
-                display = f"{os.path.basename(folder)}   [{rel}]" if rel != "." else folder
-                item = QListWidgetItem(display)
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(Qt.CheckState.Checked)
-                item.setData(Qt.ItemDataRole.UserRole, [folder])
-                self.list_targets.addItem(item)
-
-            count = self.list_targets.count()
-            self.lbl_summary.setText(
-                f"Found {count} 'results' folder(s) to delete:"
-            )
-            self.btn_clear.setEnabled(count > 0)
+            target_folders = [
+                folder for folder in results_folders
+                if os.path.basename(folder) == "results"
+            ]
+            folder_type = "'results'"
         else:
-            folders_with_tracking = 0
-            total_tracking_items = 0
-            for folder in results_folders:
-                tracking_items = self.find_tracking_items_in_folder(folder)
-                if not tracking_items:
-                    continue
-                folders_with_tracking += 1
-                total_tracking_items += len(tracking_items)
-                rel = os.path.relpath(folder, base_dir)
-                display = f"{rel}   ({len(tracking_items)} tracking item(s))"
-                item = QListWidgetItem(display)
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(Qt.CheckState.Checked)
-                item.setData(Qt.ItemDataRole.UserRole, tracking_items)
-                self.list_targets.addItem(item)
-
-            self.lbl_summary.setText(
-                f"Found {total_tracking_items} tracking item(s) across {folders_with_tracking} results folder(s):"
-            )
-            self.btn_clear.setEnabled(total_tracking_items > 0)
+            target_folders = [
+                folder for folder in results_folders
+                if os.path.basename(folder).endswith("_results")
+            ]
+            folder_type = "'*_results'"
+    
+        for folder in target_folders:
+            rel = os.path.relpath(folder, base_dir)
+            display = f"{os.path.basename(folder)}   [{rel}]" if rel != "." else folder
+    
+            item = QListWidgetItem(display)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            item.setData(Qt.ItemDataRole.UserRole, [folder])
+    
+            self.list_targets.addItem(item)
+    
+        count = self.list_targets.count()
+    
+        self.lbl_summary.setText(
+            f"Found {count} {folder_type} folder(s) to delete completely:"
+        )
+    
+        self.btn_clear.setEnabled(count > 0)
 
     def set_all_checked(self, checked: bool):
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
