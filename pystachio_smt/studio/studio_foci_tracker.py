@@ -301,6 +301,8 @@ def detect_foci_pystachio_style(
     min_diam_px: float = 3.0,
     max_diam_px: float = 12.0,
     subarray_halfsize: int = 5,
+    algorithm: str = "tophat",
+    anisotropic_masks: bool = False,
 ):
     """Detects candidate foci on a 2D image using PySTACHIO spot detection (if available)
     or SNR-thresholded top-hat maxima, iterative Gaussian masking, and 2D Gaussian width fitting."""
@@ -316,6 +318,8 @@ def detect_foci_pystachio_style(
             params = pystachio_parameters.Parameters()
             params.snr_filter_cutoff = snr_threshold
             params.subarray_halfwidth = subarray_halfsize
+            # PySTACHIO versions differ; the standard detection algorithm attribute is spot_detection_method.
+            params.spot_detection_method = algorithm
             detected = pystachio_spots.find_spots(img, params)
             if detected is not None and hasattr(detected, 'positions') and len(detected.positions) > 0:
                 for idx_p, pos in enumerate(detected.positions):
@@ -330,6 +334,8 @@ def detect_foci_pystachio_style(
         smooth_sig = ndimage.gaussian_filter(img, sigma=1.0)
         bg_est = ndimage.gaussian_filter(img, sigma=6.0)
         diff_img = smooth_sig - bg_est
+        if algorithm == "log":
+            diff_img = -ndimage.gaussian_laplace(img, sigma=1.5) * (1.5 ** 2)
 
         med = float(np.median(diff_img))
         mad = float(np.median(np.abs(diff_img - med)))
@@ -358,6 +364,17 @@ def detect_foci_pystachio_style(
         if not np.any(circle_mask):
             circle_mask[int(np.clip(np.rint(yc), 0, h - 1)), int(np.clip(np.rint(xc), 0, w - 1))] = True
 
+        extra = {}
+        if anisotropic_masks:
+            fit = fit_2d_anisotropic_gaussian(img, xc, yc, box_radius=subarray_halfsize)
+            circle_mask = gaussian_ellipse_mask(img.shape, fit, diam_sigma_mult, min_diam_px, max_diam_px)
+            dx = float(np.clip(diam_sigma_mult * fit['sigma_x'], min_diam_px, max_diam_px))
+            dy = float(np.clip(diam_sigma_mult * fit['sigma_y'], min_diam_px, max_diam_px))
+            extra = dict(sigma_x_px=fit['sigma_x'], sigma_y_px=fit['sigma_y'],
+                         mask_diameter_x_px=dx, mask_diameter_y_px=dy,
+                         aspect_ratio=max(dx, dy) / min(dx, dy), gaussian_R2=fit['r2'])
+            xc, yc = fit['x'], fit['y']
+            diam_px = 2 * np.sqrt(circle_mask.sum() / np.pi)
         object_masks.append(circle_mask)
         foci_records.append({
             'focus_id': f_idx,
@@ -366,10 +383,147 @@ def detect_foci_pystachio_style(
             'sigma_px': sig_fit,
             'equiv_diameter_px': diam_px,
             'area_px': int(np.sum(circle_mask)),
+            **extra,
         })
 
     return object_masks, foci_records
 
+
+# =========================================================================
+# ADDITIONAL FOCI DETECTORS AND ANISOTROPIC GAUSSIAN MASKS
+# =========================================================================
+def fit_2d_anisotropic_gaussian(image, x0, y0, box_radius=8):
+    """Fit axis-aligned Gaussian with independent x/y widths; return fit diagnostics."""
+    img = np.asarray(image, dtype=np.float64)
+    h, w = img.shape
+    r = max(4, int(box_radius))
+    x0, y0 = float(np.clip(x0, 0, w - 1)), float(np.clip(y0, 0, h - 1))
+    xlo, xhi = max(0, int(round(x0)) - r), min(w, int(round(x0)) + r + 1)
+    ylo, yhi = max(0, int(round(y0)) - r), min(h, int(round(y0)) + r + 1)
+    patch = img[ylo:yhi, xlo:xhi]
+    yy, xx = np.mgrid[ylo:yhi, xlo:xhi]
+    bg = float(np.percentile(patch, 20))
+    amp = max(float(patch.max() - bg), 1e-6)
+    def model(coords, a, xc, yc, sx, sy, offset):
+        x, y = coords
+        return (offset + a * np.exp(-0.5 * (((x - xc) / sx) ** 2 + ((y - yc) / sy) ** 2))).ravel()
+    try:
+        popt, _ = curve_fit(
+            model, (xx, yy), patch.ravel(),
+            p0=[amp, x0, y0, 2.0, 2.0, bg],
+            bounds=([0, xlo, ylo, 0.6, 0.6, -np.inf],
+                    [np.inf, xhi - 1, yhi - 1, max(6.0, r * 1.5), max(6.0, r * 1.5), np.inf]),
+            maxfev=1200,
+        )
+        residual = patch.ravel() - model((xx, yy), *popt)
+        ss_total = float(np.sum((patch - patch.mean()) ** 2))
+        r2 = 1.0 - float(np.sum(residual ** 2)) / ss_total if ss_total > 0 else np.nan
+        return dict(x=float(popt[1]), y=float(popt[2]), sigma_x=float(popt[3]),
+                    sigma_y=float(popt[4]), amplitude=float(popt[0]), r2=r2)
+    except (RuntimeError, ValueError, TypeError):
+        return dict(x=x0, y=y0, sigma_x=2.0, sigma_y=2.0, amplitude=amp, r2=np.nan)
+
+
+def gaussian_ellipse_mask(shape, fit, diameter_multiplier=1.5, min_diameter=3.0, max_diameter=12.0):
+    """Ellipse with independent diameters multiplier*sigma_x/y, bounded separately."""
+    dx = float(np.clip(diameter_multiplier * fit['sigma_x'], min_diameter, max_diameter))
+    dy = float(np.clip(diameter_multiplier * fit['sigma_y'], min_diameter, max_diameter))
+    yy, xx = np.ogrid[:shape[0], :shape[1]]
+    mask = (((xx - fit['x']) / (dx / 2)) ** 2 + ((yy - fit['y']) / (dy / 2)) ** 2) <= 1
+    if not mask.any():
+        mask[int(np.clip(round(fit['y']), 0, shape[0] - 1)),
+             int(np.clip(round(fit['x']), 0, shape[1] - 1))] = True
+    return mask
+
+
+def detect_additional_foci(image, method, threshold=0.0, threshold_percent=False,
+                           smooth_sigma=1.0, gradient_threshold=1.0, min_distance=4,
+                           min_area=5, max_area=300, min_sigma=1.0, max_sigma=5.0,
+                           n_scales=8, response_threshold=2.0, diameter_multiplier=1.5,
+                           min_diameter=3.0, max_diameter=12.0, fit_radius=8):
+    """Generate candidate centres using selected method, then Gaussian ellipse masks."""
+    from skimage.segmentation import watershed
+    img = np.asarray(image, dtype=np.float64)
+    img = np.nan_to_num(img, nan=float(np.nanmedian(img)) if np.isfinite(img).any() else 0.0)
+    work = ndimage.gaussian_filter(img, smooth_sigma) if smooth_sigma > 0 else img.copy()
+    candidates = []
+    if method == 'Binary Thresholding':
+        cut = float(work.max()) * threshold / 100.0 if threshold_percent else threshold
+        foreground = work > cut
+        regions = segment_binary_mask(foreground, use_watershed=True,
+                                      min_peak_dist=min_distance, min_area_px=min_area,
+                                      max_area_px=max_area)
+        for region in regions:
+            cy, cx = ndimage.center_of_mass(np.maximum(work - cut, 0) + 1e-9, labels=region, index=True)
+            candidates.append((float(cx), float(cy)))
+    elif method in ('Sobel + Watershed', 'Gradient Magnitude + Region Filling'):
+        gx = ndimage.sobel(work, axis=1)
+        gy = ndimage.sobel(work, axis=0)
+        grad = np.hypot(gx, gy)
+        med = float(np.median(grad))
+        mad = max(1.4826 * float(np.median(np.abs(grad - med))), 1e-9)
+        if method == 'Sobel + Watershed':
+            foreground = work > np.median(work) + 0.5 * np.std(work)
+            peak = (work == ndimage.maximum_filter(work, size=2 * min_distance + 1)) & foreground
+            markers, _ = ndimage.label(peak)
+            labels = watershed(grad, markers=markers, mask=foreground)
+            regions = [labels == i for i in range(1, int(labels.max()) + 1)]
+        else:
+            edges = grad > med + gradient_threshold * mad
+            edges = ndimage.binary_closing(edges, iterations=2)
+            foreground = ndimage.binary_fill_holes(edges)
+            foreground |= ndimage.binary_dilation(edges, iterations=1) & (work > np.median(work) + 0.5 * np.std(work))
+            if not np.any(foreground) or not np.any(ndimage.binary_fill_holes(foreground)):
+                foreground = work > np.median(work) + 0.5 * np.std(work)
+            foreground |= work > np.median(work) + 0.5 * np.std(work)
+            regions = segment_binary_mask(foreground, use_watershed=True,
+                                          min_peak_dist=min_distance, min_area_px=min_area,
+                                          max_area_px=max_area)
+        for region in regions:
+            area = int(region.sum())
+            if min_area <= area <= max_area and area > 0:
+                cy, cx = ndimage.center_of_mass(np.maximum(work - np.median(work), 0) + 1e-9,
+                                                 labels=region, index=True)
+                candidates.append((float(cx), float(cy)))
+        if method == 'Gradient Magnitude + Region Filling' and not candidates:
+            peak = (work == ndimage.maximum_filter(work, size=2 * min_distance + 1))
+            peak &= work > np.median(work) + 0.5 * np.std(work)
+            ys, xs = np.where(peak)
+            candidates = [(float(x), float(y)) for y, x in zip(ys, xs)]
+    else:
+        sigmas = np.linspace(min_sigma, max_sigma, max(2, int(n_scales)))
+        responses = []
+        for sigma in sigmas:
+            if method == 'Laplacian of Gaussian (LoG)':
+                response = -(sigma ** 2) * ndimage.gaussian_laplace(work, sigma)
+            else:
+                response = ndimage.gaussian_filter(work, sigma) - ndimage.gaussian_filter(work, sigma * 1.6)
+            responses.append(response)
+        response = np.max(responses, axis=0)
+        med = float(np.median(response))
+        mad = max(1.4826 * float(np.median(np.abs(response - med))), 1e-9)
+        maxima = (response == ndimage.maximum_filter(response, size=2 * min_distance + 1))
+        maxima &= response > med + response_threshold * mad
+        ys, xs = np.where(maxima)
+        candidates = [(float(x), float(y)) for y, x in zip(ys, xs)]
+    masks, records = [], []
+    for x, y in candidates:
+        fit = fit_2d_anisotropic_gaussian(img, x, y, box_radius=fit_radius)
+        mask = gaussian_ellipse_mask(img.shape, fit, diameter_multiplier, min_diameter, max_diameter)
+        area = int(mask.sum())
+        if area < min_area or area > max_area:
+            continue
+        dx = float(np.clip(diameter_multiplier * fit['sigma_x'], min_diameter, max_diameter))
+        dy = float(np.clip(diameter_multiplier * fit['sigma_y'], min_diameter, max_diameter))
+        masks.append(mask)
+        records.append(dict(focus_id=len(records) + 1, centroid_x_px=fit['x'],
+                            centroid_y_px=fit['y'], sigma_px=np.sqrt(fit['sigma_x'] * fit['sigma_y']),
+                            sigma_x_px=fit['sigma_x'], sigma_y_px=fit['sigma_y'],
+                            mask_diameter_x_px=dx, mask_diameter_y_px=dy,
+                            aspect_ratio=max(dx, dy) / min(dx, dy),
+                            equiv_diameter_px=2 * np.sqrt(area / np.pi), area_px=area,
+                            gaussian_amp=fit['amplitude'], gaussian_R2=fit['r2']))
+    return masks, records
 
 def detect_foci_from_line_profiles(
     search_dirs: list,
@@ -502,6 +656,11 @@ class FociTrackerTab(QWidget):
         "PySTACHIO Spot Detection",
         "Otsu Thresholding",
         "Multi-Otsu Thresholding",
+        "Binary Thresholding",
+        "Sobel + Watershed",
+        "Gradient Magnitude + Region Filling",
+        "Laplacian of Gaussian (LoG)",
+        "Difference of Gaussians (DoG)",
     ]
 
     IMAGE_SOURCES = [
@@ -546,6 +705,9 @@ class FociTrackerTab(QWidget):
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setWidget(self.canvas)
         layout.addWidget(self.scroll_area)
+        self.shape_canvas = _FociMplCanvas(self, width=9, height=4, dpi=100)
+        self.shape_canvas.setMinimumHeight(360)
+        layout.addWidget(self.shape_canvas)
 
     def _init_sidebar_options(self):
         self.options_group = QGroupBox("Foci / Condensate Tracker Options")
@@ -709,6 +871,47 @@ class FociTrackerTab(QWidget):
         area_layout.addWidget(self.spin_max_area)
         self.area_bounds_widget = area_row
 
+        # Additional image-based detection and anisotropic Gaussian controls
+        self.lbl_pystachio_algorithm = QLabel("PySTACHIO Algorithm:")
+        self.combo_pystachio_algorithm = _NoScrollComboBox()
+        self.combo_pystachio_algorithm.addItems(["tophat", "log"])
+        self.chk_ellipse_pystachio = QCheckBox("Anisotropic Gaussian Masks (PySTACHIO)")
+        self.chk_ellipse_pystachio.setChecked(False)
+        self.lbl_binary_threshold = QLabel("Binary Intensity Threshold:")
+        self.spin_binary_threshold = _NoScrollDoubleSpinBox()
+        self.spin_binary_threshold.setRange(-1e9, 1e9)
+        self.spin_binary_threshold.setDecimals(2)
+        self.spin_binary_threshold.setValue(100.0)
+        self.chk_threshold_percent = QCheckBox("Threshold as % of Image Maximum")
+        self.lbl_gradient_threshold = QLabel("Gradient Threshold (MAD):")
+        self.spin_gradient_threshold = _NoScrollDoubleSpinBox()
+        self.spin_gradient_threshold.setRange(0.0, 100.0)
+        self.spin_gradient_threshold.setValue(1.0)
+        self.lbl_min_blob_sigma = QLabel("Min Blob Sigma (px):")
+        self.spin_min_blob_sigma = _NoScrollDoubleSpinBox()
+        self.spin_min_blob_sigma.setRange(0.5, 30.0)
+        self.spin_min_blob_sigma.setValue(1.0)
+        self.lbl_max_blob_sigma = QLabel("Max Blob Sigma (px):")
+        self.spin_max_blob_sigma = _NoScrollDoubleSpinBox()
+        self.spin_max_blob_sigma.setRange(0.5, 50.0)
+        self.spin_max_blob_sigma.setValue(5.0)
+        self.lbl_blob_scales = QLabel("Blob Scales:")
+        self.spin_blob_scales = _NoScrollSpinBox()
+        self.spin_blob_scales.setRange(2, 50)
+        self.spin_blob_scales.setValue(8)
+        self.lbl_blob_response = QLabel("Blob Response Threshold (MAD):")
+        self.spin_blob_response = _NoScrollDoubleSpinBox()
+        self.spin_blob_response.setRange(0.0, 100.0)
+        self.spin_blob_response.setValue(2.0)
+        self.lbl_gaussian_fit_radius = QLabel("Gaussian Fit Radius (px):")
+        self.spin_gaussian_fit_radius = _NoScrollSpinBox()
+        self.spin_gaussian_fit_radius.setRange(4, 30)
+        self.spin_gaussian_fit_radius.setValue(8)
+        self.lbl_shape_bins = QLabel("Foci Histogram Bins:")
+        self.spin_shape_bins = _NoScrollSpinBox()
+        self.spin_shape_bins.setRange(3, 100)
+        self.spin_shape_bins.setValue(15)
+        self.spin_shape_bins.valueChanged.connect(self._plot_shape_histograms)
         self.chk_auto_apply_filter = QCheckBox("Apply Registered Mask Filter to Tracks")
         self.chk_auto_apply_filter.setChecked(True)
 
@@ -775,6 +978,17 @@ class FociTrackerTab(QWidget):
         form.addRow(self.lbl_ws_dist, self.spin_ws_dist)
         form.addRow(self.lbl_area_bounds, self.area_bounds_widget)
 
+        form.addRow(self.lbl_pystachio_algorithm, self.combo_pystachio_algorithm)
+        form.addRow(self.chk_ellipse_pystachio)
+        form.addRow(self.lbl_binary_threshold, self.spin_binary_threshold)
+        form.addRow(self.chk_threshold_percent)
+        form.addRow(self.lbl_gradient_threshold, self.spin_gradient_threshold)
+        form.addRow(self.lbl_min_blob_sigma, self.spin_min_blob_sigma)
+        form.addRow(self.lbl_max_blob_sigma, self.spin_max_blob_sigma)
+        form.addRow(self.lbl_blob_scales, self.spin_blob_scales)
+        form.addRow(self.lbl_blob_response, self.spin_blob_response)
+        form.addRow(self.lbl_gaussian_fit_radius, self.spin_gaussian_fit_radius)
+        form.addRow(self.lbl_shape_bins, self.spin_shape_bins)
         form.addRow(self.chk_auto_apply_filter)
         form.addRow(self.btn_detect_current)
         form.addRow(self.btn_register_current)
@@ -800,7 +1014,26 @@ class FociTrackerTab(QWidget):
         is_spot = method.startswith("PySTACHIO")
         is_otsu = method.startswith("Otsu")
         is_multiotsu = method.startswith("Multi-Otsu")
+        is_new = method in self.METHODS[5:]
+        is_blob = method in ("Laplacian of Gaussian (LoG)", "Difference of Gaussians (DoG)")
+        is_binary = method == "Binary Thresholding"
+        is_gradient = method in ("Sobel + Watershed", "Gradient Magnitude + Region Filling")
         is_thresh = is_otsu or is_multiotsu
+        for label, widget, show in (
+            (self.lbl_pystachio_algorithm, self.combo_pystachio_algorithm, is_spot),
+            (None, self.chk_ellipse_pystachio, is_spot),
+            (self.lbl_binary_threshold, self.spin_binary_threshold, is_binary),
+            (None, self.chk_threshold_percent, is_binary),
+            (self.lbl_gradient_threshold, self.spin_gradient_threshold, is_gradient),
+            (self.lbl_min_blob_sigma, self.spin_min_blob_sigma, is_blob),
+            (self.lbl_max_blob_sigma, self.spin_max_blob_sigma, is_blob),
+            (self.lbl_blob_scales, self.spin_blob_scales, is_blob),
+            (self.lbl_blob_response, self.spin_blob_response, is_blob),
+            (self.lbl_gaussian_fit_radius, self.spin_gaussian_fit_radius, is_new or is_spot),
+        ):
+            if label is not None:
+                label.setVisible(show)
+            widget.setVisible(show)
 
         self.lbl_image_source.setVisible(not is_tracking and not is_line_fit)
         self.combo_image_source.setVisible(not is_tracking and not is_line_fit)
@@ -827,21 +1060,21 @@ class FociTrackerTab(QWidget):
         self.lbl_snr_thresh.setVisible(is_spot)
         self.spin_snr_thresh.setVisible(is_spot)
 
-        self.lbl_diam_mult.setVisible(is_tracking or is_line_fit or is_spot)
-        self.spin_diam_mult.setVisible(is_tracking or is_line_fit or is_spot)
-        self.lbl_diam_bounds.setVisible(is_tracking or is_line_fit or is_spot)
-        self.diam_bounds_widget.setVisible(is_tracking or is_line_fit or is_spot)
+        self.lbl_diam_mult.setVisible(is_tracking or is_line_fit or is_spot or is_new)
+        self.spin_diam_mult.setVisible(is_tracking or is_line_fit or is_spot or is_new)
+        self.lbl_diam_bounds.setVisible(is_tracking or is_line_fit or is_spot or is_new)
+        self.diam_bounds_widget.setVisible(is_tracking or is_line_fit or is_spot or is_new)
 
-        self.lbl_smooth_sigma.setVisible(is_thresh)
-        self.spin_smooth_sigma.setVisible(is_thresh)
+        self.lbl_smooth_sigma.setVisible(is_thresh or is_new)
+        self.spin_smooth_sigma.setVisible(is_thresh or is_new)
         self.lbl_multiotsu_classes.setVisible(is_multiotsu)
         self.spin_multiotsu_classes.setVisible(is_multiotsu)
         self.chk_watershed.setVisible(is_thresh)
-        self.lbl_ws_dist.setVisible(is_thresh)
-        self.spin_ws_dist.setVisible(is_thresh)
+        self.lbl_ws_dist.setVisible(is_thresh or is_new)
+        self.spin_ws_dist.setVisible(is_thresh or is_new)
         self.spin_ws_dist.setEnabled(self.chk_watershed.isChecked())
-        self.lbl_area_bounds.setVisible(is_thresh)
-        self.area_bounds_widget.setVisible(is_thresh)
+        self.lbl_area_bounds.setVisible(is_thresh or is_new)
+        self.area_bounds_widget.setVisible(is_thresh or is_new)
 
     def _on_coloc_merge_toggled(self, checked: bool):
         self.spin_coloc_dist.setEnabled(checked)
@@ -1850,8 +2083,33 @@ class FociTrackerTab(QWidget):
                 diam_sigma_mult=self.spin_diam_mult.value(),
                 min_diam_px=self.spin_min_diam.value(),
                 max_diam_px=self.spin_max_diam.value(),
+                algorithm=self.combo_pystachio_algorithm.currentText(),
+                anisotropic_masks=self.chk_ellipse_pystachio.isChecked(),
             )
-
+        # -----------------------------------------------------------------
+        # ADDITIONAL IMAGE-BASED FOCI DETECTORS
+        # -----------------------------------------------------------------
+        elif method in self.METHODS[5:]:
+            if src_img is None:
+                return None, src_desc, [], [], [], pd.DataFrame()
+            object_masks, raw_records = detect_additional_foci(
+                src_img, method,
+                threshold=self.spin_binary_threshold.value(),
+                threshold_percent=self.chk_threshold_percent.isChecked(),
+                smooth_sigma=self.spin_smooth_sigma.value(),
+                gradient_threshold=self.spin_gradient_threshold.value(),
+                min_distance=self.spin_ws_dist.value(),
+                min_area=self.spin_min_area.value(),
+                max_area=self.spin_max_area.value(),
+                min_sigma=self.spin_min_blob_sigma.value(),
+                max_sigma=max(self.spin_min_blob_sigma.value(), self.spin_max_blob_sigma.value()),
+                n_scales=self.spin_blob_scales.value(),
+                response_threshold=self.spin_blob_response.value(),
+                diameter_multiplier=self.spin_diam_mult.value(),
+                min_diameter=self.spin_min_diam.value(),
+                max_diameter=self.spin_max_diam.value(),
+                fit_radius=self.spin_gaussian_fit_radius.value(),
+            )
         # -----------------------------------------------------------------
         # PIPELINES 3 & 4: OTSU / MULTI-OTSU + OPTIONAL WATERSHEDDING
         # -----------------------------------------------------------------
@@ -1902,6 +2160,24 @@ class FociTrackerTab(QWidget):
             overlap_threshold=0.50,
         )
 
+        # Recompute final mask geometry after overlap merging (also handles merged ellipses).
+        for obj_m, rec in zip(object_masks, raw_records):
+            if method not in self.METHODS[5:] and not (method.startswith('PySTACHIO') and self.chk_ellipse_pystachio.isChecked()):
+                continue
+            area = int(np.sum(obj_m))
+            rec['area_px'] = area
+            rec['equiv_diameter_px'] = 2.0 * np.sqrt(area / np.pi) if area else 0.0
+            if 'sigma_x_px' in rec and 'sigma_y_px' in rec and rec.get('n_merged_tracks', 1) > 1:
+                rec['sigma_x_px'] = np.nan
+                rec['sigma_y_px'] = np.nan
+                rec['gaussian_R2'] = np.nan
+        for obj_m, rec in zip(object_masks, raw_records):
+            if 'aspect_ratio' not in rec or not np.isfinite(rec.get('aspect_ratio', np.nan)):
+                ys, xs = np.where(obj_m)
+                if len(xs) > 1:
+                    covariance = np.cov(np.vstack((xs, ys)))
+                    eig = np.maximum(np.linalg.eigvalsh(covariance), 0)
+                    rec['aspect_ratio'] = float(np.sqrt(eig[-1] / eig[0])) if eig[0] > 1e-9 else np.nan
         # Transform masks to primary registration channel
         target_shape = None
         if register_chan != detect_chan:
@@ -2018,6 +2294,11 @@ class FociTrackerTab(QWidget):
                 'centroid_x_px': rec['centroid_x_px'],
                 'centroid_y_px': rec['centroid_y_px'],
                 'sigma_px': rec.get('sigma_px', np.nan),
+                'sigma_x_px': rec.get('sigma_x_px', np.nan),
+                'sigma_y_px': rec.get('sigma_y_px', np.nan),
+                'mask_diameter_x_px': rec.get('mask_diameter_x_px', np.nan),
+                'mask_diameter_y_px': rec.get('mask_diameter_y_px', np.nan),
+                'aspect_ratio': rec.get('aspect_ratio', np.nan),
                 'equiv_diameter_px': rec['equiv_diameter_px'],
                 'equiv_diameter_nm': equiv_diam_nm,
                 'area_px': area_px,
@@ -3002,3 +3283,40 @@ class FociTrackerTab(QWidget):
 
         fig.tight_layout(pad=1.4, h_pad=2.0, w_pad=1.8)
         self.canvas.draw()
+        self._plot_shape_histograms()
+    # =====================================================================
+    # ADDITIONAL FOCI MASK SIZE / SHAPE HISTOGRAMS
+    # =====================================================================
+    def _plot_shape_histograms(self, *args):
+        if not hasattr(self, 'shape_canvas'):
+            return
+        fig = self.shape_canvas.fig
+        fig.clf()
+        df = self.batch_foci_df if not self.batch_foci_df.empty else self.last_foci_df
+        bins = self.spin_shape_bins.value() if hasattr(self, 'spin_shape_bins') else 15
+        specs = [
+            ('area_px', 'Mask Area (px²)', '#008080'),
+            ('equiv_diameter_nm', 'Equivalent Mask Diameter (nm)', '#2e6da4'),
+            ('aspect_ratio', 'Mask Aspect Ratio (Major / Minor)', '#a050a0'),
+            ('sigma_x_px', 'Gaussian σx (px)', '#d88a20'),
+            ('sigma_y_px', 'Gaussian σy (px)', '#4b9d56'),
+            ('mask_diameter_x_px', 'Mask X Diameter (px)', '#4a78c2'),
+            ('mask_diameter_y_px', 'Mask Y Diameter (px)', '#c25a78'),
+        ]
+        for idx, (column, title, color) in enumerate(specs, 1):
+            ax = fig.add_subplot(2, 4, idx)
+            if not df.empty and column in df.columns:
+                vals = pd.to_numeric(df[column], errors='coerce').to_numpy(dtype=float)
+                vals = vals[np.isfinite(vals)]
+            else:
+                vals = np.array([])
+            if vals.size:
+                ax.hist(vals, bins=bins, color=color, alpha=0.75, edgecolor='black', linewidth=0.5)
+                ax.axvline(np.median(vals), color='#D81B60', linestyle='--', linewidth=1.2)
+            else:
+                ax.text(0.5, 0.5, 'No measurements', ha='center', va='center', transform=ax.transAxes, fontsize=8)
+            ax.set_title(title, fontsize=8)
+            ax.set_ylabel('Foci Count', fontsize=8)
+            ax.tick_params(labelsize=7)
+        fig.tight_layout(pad=1.2, w_pad=1.0, h_pad=1.5)
+        self.shape_canvas.draw()
