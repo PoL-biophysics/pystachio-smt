@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QFormLayout,
     QPushButton, QLabel, QComboBox, QSpinBox, QDoubleSpinBox,
     QCheckBox, QFileDialog, QMessageBox, QProgressDialog, QApplication,
-    QScrollArea
+    QScrollArea, QStackedWidget
 )
 from PyQt6.QtCore import Qt
 
@@ -697,17 +697,43 @@ class FociTrackerTab(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
 
+        self.combo_plot_view = _NoScrollComboBox()
+        self.combo_plot_view.addItems(["Condensate Finder", "Statistics Plots"])
+        layout.addWidget(self.combo_plot_view)
+        self.plot_view_stack = QStackedWidget(self)
+        layout.addWidget(self.plot_view_stack, 1)
+
+        finder_page = QWidget(self)
+        finder_layout = QVBoxLayout(finder_page)
+        finder_layout.setContentsMargins(0, 0, 0, 0)
         self.canvas = _FociMplCanvas(self, width=9, height=7, dpi=100)
         self.toolbar = NavigationToolbar(self.canvas, self)
-        layout.addWidget(self.toolbar)
+        finder_layout.addWidget(self.toolbar)
 
         self.scroll_area = QScrollArea(self)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setWidget(self.canvas)
-        layout.addWidget(self.scroll_area)
+        finder_layout.addWidget(self.scroll_area, 1)
+        self.plot_view_stack.addWidget(finder_page)
+
+        statistics_page = QWidget(self)
+        statistics_layout = QVBoxLayout(statistics_page)
+        statistics_layout.setContentsMargins(0, 0, 0, 0)
+        statistics_scroll = QScrollArea(self)
+        statistics_scroll.setWidgetResizable(True)
+        statistics_content = QWidget()
+        statistics_content_layout = QVBoxLayout(statistics_content)
+        statistics_content_layout.setContentsMargins(0, 0, 0, 0)
         self.shape_canvas = _FociMplCanvas(self, width=9, height=4, dpi=100)
         self.shape_canvas.setMinimumHeight(360)
-        layout.addWidget(self.shape_canvas)
+        statistics_content_layout.addWidget(self.shape_canvas)
+        self.intensity_canvas = _FociMplCanvas(self, width=9, height=3, dpi=100)
+        self.intensity_canvas.setMinimumHeight(280)
+        statistics_content_layout.addWidget(self.intensity_canvas)
+        statistics_scroll.setWidget(statistics_content)
+        statistics_layout.addWidget(statistics_scroll)
+        self.plot_view_stack.addWidget(statistics_page)
+        self.combo_plot_view.currentIndexChanged.connect(self.plot_view_stack.setCurrentIndex)
 
     def _init_sidebar_options(self):
         self.options_group = QGroupBox("Foci / Condensate Tracker Options")
@@ -3284,6 +3310,53 @@ class FociTrackerTab(QWidget):
         fig.tight_layout(pad=1.4, h_pad=2.0, w_pad=1.8)
         self.canvas.draw()
         self._plot_shape_histograms()
+        self._plot_pixel_intensity_histogram()
+    # =====================================================================
+    # PIXEL INTENSITY HISTOGRAM (FULL IMAGE / INSIDE VS OUTSIDE FOCI)
+    # =====================================================================
+    def _plot_pixel_intensity_histogram(self):
+        if not hasattr(self, 'intensity_canvas'):
+            return
+        fig = self.intensity_canvas.fig
+        fig.clf()
+        ax = fig.add_subplot(111)
+        img = self.last_source_image
+        if img is None:
+            ax.text(0.5, 0.5, 'No TIFF image loaded for pixel intensities',
+                    ha='center', va='center', transform=ax.transAxes, fontsize=8)
+            ax.set_title('Pixel Intensity Distribution', fontsize=9)
+        else:
+            img = np.asarray(img, dtype=np.float64)
+            finite = np.isfinite(img)
+            values = img[finite]
+            if values.size:
+                masks = [np.asarray(m, dtype=bool) for m in self.last_detected_masks
+                         if np.shape(m) == img.shape]
+                if masks:
+                    inside = np.any(masks, axis=0) & finite
+                    outside = (~np.any(masks, axis=0)) & finite
+                    edges = np.histogram_bin_edges(values, bins=50)
+                    if np.any(inside):
+                        ax.hist(img[inside], bins=edges, density=True, color='#ff4081', alpha=0.55,
+                                label=f'Inside Foci (n={np.count_nonzero(inside)})')
+                    if np.any(outside):
+                        ax.hist(img[outside], bins=edges, density=True, color='#40c4ff', alpha=0.55,
+                                label=f'Outside Foci (n={np.count_nonzero(outside)})')
+                    ax.set_title('Pixel Intensity Distribution: Inside vs Outside Foci', fontsize=9)
+                    if np.any(inside) or np.any(outside):
+                        ax.legend(loc='upper right', fontsize=8)
+                else:
+                    ax.hist(values, bins=50, density=True, color='#008080', alpha=0.75,
+                            edgecolor='black', linewidth=0.5)
+                    ax.set_title('Pixel Intensity Distribution (Full Image)', fontsize=9)
+            else:
+                ax.text(0.5, 0.5, 'No finite pixel intensities',
+                        ha='center', va='center', transform=ax.transAxes, fontsize=8)
+                ax.set_title('Pixel Intensity Distribution', fontsize=9)
+        ax.set_xlabel('Pixel Intensity', fontsize=8)
+        ax.set_ylabel('Probability Density', fontsize=8)
+        fig.tight_layout(pad=1.2)
+        self.intensity_canvas.draw()
     # =====================================================================
     # ADDITIONAL FOCI MASK SIZE / SHAPE HISTOGRAMS
     # =====================================================================
