@@ -778,9 +778,6 @@ def step_1_preprocessing(
             "--ALEX", str(merged.get("alex", "False")),
             "--pixel_size", str(merged.get("pxsize", merged.get("pixel_size", "0.120"))),
             "--mask_type", str(merged.get("mask_type", "AI")),
-            "--model_type", str(merged.get("model_type", "unet")),
-            "--model", str(merged.get("model", "")),
-            "--model_params", str(merged.get("model_params", "")),
             "--threshold_param", str(merged.get("threshold_param", "0.5")),
             "--dilations", str(merged.get("dilations", "1")),
             "--area_filter", str(merged.get("area_filter", "100")),
@@ -797,6 +794,11 @@ def step_1_preprocessing(
             "--cell_fitting", str(merged.get("cell_fitting", "False")),
             "--overwrite", str(merged.get("overwrite", "True")),
         ]
+        # Only pass model arguments when values are provided.
+        for key in ("model_type", "model", "model_params"):
+            value = str(merged.get(key, "")).strip()
+            if value:
+                cli_args.extend([f"--{key}", value])
 
         print(f"[RUN PIPELINE] Running preprocess with args: {' '.join(cli_args)}", flush=True)
         if hasattr(preprocess, "main"):

@@ -761,7 +761,8 @@ class BeadRegistrar:
         for label_name, bead_file in bead_targets:
             beads = io.imread(bead_file)
             if beads.ndim == 3:
-                beads = np.mean(beads, axis=0)
+                avg_beads_n = min(10, beads.shape[0])
+                beads = np.mean(beads[:avg_beads_n], axis=0)
 
             beads_float = img_as_float64(beads)
             if summed_img is not None:
@@ -1644,24 +1645,29 @@ class AnalysisPipeline:
         image_dict = {}
         if self.channel == "R":
             bf_r_img = _load_bg_image("BF_R")
-            if bf_r_img is not None: 
+            if bf_r_img is not None:
                 image_dict["Brightfield (BF_R)"] = bf_r_img
             else:
                 bf_img = _load_bg_image("BF")
                 if bf_img is not None: image_dict["Brightfield (BF)"] = bf_img
-
-            r_avg_img = _load_bg_image("R_avg")
-            if r_avg_img is not None: 
-                image_dict["Fluorescence (R_avg)"] = r_avg_img
-            else:
-                l_avg_img = _load_bg_image("L_avg")
-                if l_avg_img is not None: image_dict["Fluorescence (L_avg)"] = l_avg_img
         else:
             bf_img = _load_bg_image("BF")
             if bf_img is not None: image_dict["Brightfield (BF)"] = bf_img
-
+        
+        num_channels = int(getattr(self.args, 'num_channels', 1))
+        
+        if num_channels == 2:
             l_avg_img = _load_bg_image("L_avg")
-            if l_avg_img is not None: image_dict["Fluorescence (L_avg)"] = l_avg_img
+            r_avg_img = _load_bg_image("R_avg")
+            if l_avg_img is not None:
+                image_dict["Fluorescence (L_avg)"] = l_avg_img
+            if r_avg_img is not None:
+                image_dict["Fluorescence (R_avg)"] = r_avg_img
+        else:
+            target_avg = "R_avg" if self.channel == "R" else "L_avg"
+            target_img = _load_bg_image(target_avg)
+            if target_img is not None:
+                image_dict[f"Fluorescence ({target_avg})"] = target_img
 
         raw_edited_mask = ImageProcessor.interactive_edit_mask(
             mask=existing_mask, bg_img=image_dict.get(list(image_dict.keys())[0], None), image_dict=image_dict
@@ -2479,7 +2485,7 @@ class AnalysisPipeline:
 
             raw_manual_mask = ImageProcessor.interactive_edit_mask(mask=existing_mask, bg_img=bf_cropped, fl_img=fl_avg)
             mask = (raw_manual_mask > 0).astype(np.uint8) * 255
-        elif mask_type == "file":
+        elif mask_type == "FILE":
             mask_files = glob.glob(f"{self.save_dir}/{self.mask_prefix}*.tif")
             mask = io.imread(mask_files[0]) if mask_files else np.zeros_like(img_for_masking)
             mask = (mask > 0).astype(np.uint8) * 255
@@ -2883,7 +2889,7 @@ if __name__ == "__main__":
     parser.add_argument("--pixel_size", type=float, default=0.051, help="Pixel size in micrometers")
     
     # Segmentation & Masking
-    parser.add_argument("--mask_type", type=str, default="AI", choices=["AI", "BF", "FL_AI", "THRESHOLD", "WHOLE", "MANUAL", "file"], help="Mask generation mode")
+    parser.add_argument("--mask_type", type=lambda x: x.upper(), default="AI", choices=["AI", "BF", "FL_AI", "THRESHOLD", "WHOLE", "MANUAL", "FILE"], help="Mask generation mode")
     parser.add_argument("--model_type", type=str, default="unet", choices=["unet", "keras", "pytorch", "cellpose", "omnitorch"], help="Segmentation model architecture")
     parser.add_argument("--model", type=str, default="", help="Path or URL to model file")
     parser.add_argument("--threshold_param",type=float,default=0.5,help="Segmentation probability threshold")
