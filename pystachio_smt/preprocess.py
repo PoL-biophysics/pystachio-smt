@@ -83,77 +83,111 @@ class MathUtils:
 class IntensityAnalyzer:
     """Handles plotting of intensity traces and fitting to exponential decay models."""
     @staticmethod
-    def plot_intensity(intensity_data, channel, index, frames, save_dir):
+    def plot_intensity(intensity_data, channel, index, frames, save_dir, metric_type="mean"):
         intensity_data_x = np.asarray(intensity_data[0])
-        intensity_data_y = np.asarray(intensity_data[1])
-        
+        intensity_data_y = np.asarray(intensity_data[1], dtype=np.float64)
+
+        is_total = (str(metric_type).lower() == "total")
+        file_prefix = "Total_intensity" if is_total else "Int_intensity"
+        y_label = "Total Integrated Intensity (Counts)" if is_total else "Mean Intensity (Counts/px)"
+
         # 1. Full raw intensity trace
         fig = plt.figure(figsize=(7, 5))
         ax = fig.subplots()
-        ax.plot(intensity_data_x[:frames], intensity_data_y[:frames], label=f'{channel}')
+        ax.plot(intensity_data_x[:frames], intensity_data_y[:frames], label=f'{channel} ({metric_type})')
         ax.legend(fontsize=12)
         ax.set_xlabel("Frame Number")
-        ax.set_ylabel("Intensity (Counts)")
-        plt.savefig(f'{save_dir}/Int_intensity_{channel}_obj_{index}.png')
-        plt.close()
+        ax.set_ylabel(y_label)
+        plt.tight_layout()
+        plt.savefig(f'{save_dir}/{file_prefix}_{channel}_obj_{index}.png')
+        plt.close(fig)
 
         # 2. First 50 frames exponential decay fitting
         fig = plt.figure(figsize=(7, 5))
         ax = fig.subplots()
-        
+
         fit_frames = min(50, len(intensity_data_x))
         x_fit_range = intensity_data_x[:fit_frames]
         y_fit_range = intensity_data_y[:fit_frames]
-        
-        ax.plot(x_fit_range, y_fit_range, label=f'{channel}')
-        
+
+        ax.plot(x_fit_range, y_fit_range, label=f'{channel} ({metric_type})')
+
         fit_quality = []
         baseline_index = min(50, len(intensity_data_y) - 1)
-        baseline = intensity_data_y[baseline_index]
-        
+        baseline = float(intensity_data_y[baseline_index])
+
         guess_frames = min(10, len(intensity_data_x))
         x_, y_ = intensity_data_x[:guess_frames], intensity_data_y[:guess_frames]
+        amp_guess = max(1.0, float(np.max(y_) - baseline))
 
         try:
             fit_exp_1 = lambda x, A, k: MathUtils.exp_1(x, A, k, baseline)
-            params, cov = optimize.curve_fit(fit_exp_1, x_, y_, p0=(max(y_), 1))
+            params, cov = optimize.curve_fit(fit_exp_1, x_, y_, p0=(amp_guess, 0.2), maxfev=5000)
             model_1 = MathUtils.exp_1(x_fit_range, params[0], params[1], baseline)
             rchisq_1 = MathUtils.chisq(y_fit_range, model_1, model_1) / max(1, (len(model_1) - 1 - 2))
             ax.plot(x_fit_range, model_1, linestyle="--", label="Single exp")
             fit_quality.append([params, rchisq_1])
         except Exception:
-            print(f"Cell {index} ({channel}): Cannot fit to 1 exp", flush=True)
+            print(f"Cell {index} ({channel}, {metric_type}): Cannot fit to 1 exp", flush=True)
             fit_quality.append(0)
-            
+
         try:
             fit_exp_2 = lambda x, A, k, A1, k1: MathUtils.exp_2(x, A, k, A1, k1, baseline)
-            params, cov = optimize.curve_fit(fit_exp_2, x_, y_, p0=(1e5, 1, 1e5, 1))
+            params, cov = optimize.curve_fit(
+                fit_exp_2, x_, y_,
+                p0=(0.5 * amp_guess, 0.5, 0.5 * amp_guess, 0.05),
+                maxfev=10000
+            )
             model_2 = MathUtils.exp_2(x_fit_range, params[0], params[1], params[2], params[3], baseline)
             rchisq_2 = MathUtils.chisq(y_fit_range, model_2, model_2) / max(1, (len(model_2) - 1 - 4))
             ax.plot(x_fit_range, model_2, linestyle="--", label="Double exp")
             fit_quality.append([params, rchisq_2])
         except Exception:
-            print(f"Cell {index} ({channel}): Cannot fit to 2 exp", flush=True)
+            print(f"Cell {index} ({channel}, {metric_type}): Cannot fit to 2 exp", flush=True)
             fit_quality.append(0)
 
-        try:    
+        try:
             fit_exp_3 = lambda x, A, k, A1, k1, A2, k2: MathUtils.exp_3(x, A, k, A1, k1, A2, k2, baseline)
-            params, cov = optimize.curve_fit(fit_exp_3, x_, y_, p0=(0.75e5, 1, 0.75e5, 1, 0.75e5, 1))
+            params, cov = optimize.curve_fit(
+                fit_exp_3, x_, y_,
+                p0=(0.34 * amp_guess, 1.0, 0.33 * amp_guess, 0.2, 0.33 * amp_guess, 0.02),
+                maxfev=15000
+            )
             model_3 = MathUtils.exp_3(x_fit_range, params[0], params[1], params[2], params[3], params[4], params[5], baseline)
             rchisq_3 = MathUtils.chisq(y_fit_range, model_3, model_3) / max(1, (len(model_3) - 1 - 6))
             ax.plot(x_fit_range, model_3, linestyle="--", label="Triple exp")
-            fit_quality.append([params, rchisq_3])    
+            fit_quality.append([params, rchisq_3])
         except Exception:
-            print(f"Cell {index} ({channel}): Cannot fit to 3 exp", flush=True)
+            print(f"Cell {index} ({channel}, {metric_type}): Cannot fit to 3 exp", flush=True)
             fit_quality.append(0)
 
         ax.legend(fontsize=8)
         ax.set_xlabel("Frame Number")
-        ax.set_ylabel("Intensity (Counts)")
-        plt.savefig(f'{save_dir}/Int_intensity_fit_{channel}_obj_{index}.png')
-        plt.close()
-        
+        ax.set_ylabel(y_label)
+        plt.tight_layout()
+        plt.savefig(f'{save_dir}/{file_prefix}_fit_{channel}_obj_{index}.png')
+        plt.close(fig)
+
         return fit_quality
+
+    @staticmethod
+    def save_fit_params_csv(fit_quality, csv_path):
+        fit_rows = []
+        model_names = ["Single Exp", "Double Exp", "Triple Exp"]
+        for i, fit_res in enumerate(fit_quality):
+            if fit_res != 0:
+                params, rchisq = fit_res
+                row = {'Model': model_names[i], 'Reduced_ChiSq': rchisq, 'Status': 'Success'}
+                if len(params) >= 2:
+                    row.update({'A': params[0], 'k': params[1]})
+                if len(params) >= 4:
+                    row.update({'A1': params[2], 'k1': params[3]})
+                if len(params) >= 6:
+                    row.update({'A2': params[4], 'k2': params[5]})
+                fit_rows.append(row)
+            else:
+                fit_rows.append({'Model': model_names[i], 'Status': 'Fit Failed'})
+        pd.DataFrame(fit_rows).to_csv(csv_path, index=False)
 
 class ImageProcessor:
     @staticmethod
@@ -203,12 +237,15 @@ class ImageProcessor:
             
         try:
             tform = ski_transform.AffineTransform(matrix=tmats)
-            
-            # tmats maps R -> L when ref_ch == "L"
-            if ref_ch == "L":
-                # L -> R warp needs R (dst) -> L (src) mapping => tform
-                # R -> L warp needs L (dst) -> R (src) mapping => tform.inverse
-                transform_to_apply = tform if (src_ch == "L" and dst_ch == "R") else tform.inverse
+
+            # StackReg convention: tmats maps ref_ch -> other_ch.
+            # ski_transform.warp requires dst -> src:
+            #   - warping ref -> other needs (other -> ref) == tform.inverse
+            #   - warping other -> ref needs (ref -> other) == tform
+            if src_ch == ref_ch:
+                transform_to_apply = tform.inverse
+            elif dst_ch == ref_ch:
+                transform_to_apply = tform
             else:
                 transform_to_apply = tform.inverse if (src_ch == "L" and dst_ch == "R") else tform
 
@@ -548,7 +585,7 @@ class BeadRegistrar:
 
     def save_manual_overlay_and_metrics(self, ch1_norm, ch2_norm, matrix, save_dir, method_label="Manual Registration"):
         tform = ski_transform.AffineTransform(matrix=matrix)
-        warped_ch2 = ski_transform.warp(ch2_norm, tform.inverse)
+        warped_ch2 = ski_transform.warp(ch2_norm, tform)
 
         ncc_before = self.calculate_ncc(ch1_norm, ch2_norm)
         ncc_after = self.calculate_ncc(ch1_norm, warped_ch2)
@@ -714,12 +751,13 @@ class BeadRegistrar:
         np.save(f"{save_dir}/transformation_matrix.npy", tmats)
         return tmats
 
-    def _interactive_drag_registration(self, img, save_dir: str):
+    def _interactive_drag_registration(self, img, save_dir: str, channel: str = "L"):
         h, w = img.shape[:2]
         if w >= h and w > 1:
             half_w = w // 2
-            ch1 = img[:, :half_w].astype(float)
-            ch2 = img[:, half_w:].astype(float)
+            L = img[:, :half_w].astype(float)
+            R = img[:, half_w:].astype(float)
+            ch1, ch2 = (L, R) if str(channel).upper() == "L" else (R, L)
         else:
             ch1, ch2 = img.astype(float), img.astype(float)
 
@@ -824,7 +862,7 @@ class BeadRegistrar:
         t_back = ski_transform.AffineTransform(translation=np.array(center) + np.array([dx, dy]))
         final_tform = t_center + t_rot + t_back
 
-        matrix = final_tform.params.astype(np.float64)
+        matrix = final_tform.inverse.params.astype(np.float64)
 
         os.makedirs(save_dir, exist_ok=True)
         out_npy = os.path.join(save_dir, "transformation_matrix.npy")
@@ -836,7 +874,7 @@ class BeadRegistrar:
         self.save_manual_overlay_and_metrics(ch1_norm, ch2_norm, matrix, save_dir, method_label="Interactive Drag Registration")
         return matrix
 
-    def interactive_manual_registration(self, image_path: str, save_dir: str, num_pairs: int = 10):
+    def interactive_manual_registration(self, image_path: str, save_dir: str, num_pairs: int = 10, channel: str = "L"):
         target_path = image_path
         if os.path.isdir(image_path) or not os.path.exists(image_path):
             search_pattern = f"{image_path}_*" if not os.path.exists(image_path) else os.path.join(image_path, "*")
@@ -855,16 +893,17 @@ class BeadRegistrar:
         if img.ndim == 3: img = np.mean(img, axis=0) 
 
         if int(num_pairs) <= 0:
-            return self._interactive_drag_registration(img, save_dir)
+            return self._interactive_drag_registration(img, save_dir, channel=channel)
             
         fig, ax = plt.subplots(figsize=(12, 6))
         h, w = img.shape[:2]
         if w >= h and w > 1:
             half_w = w // 2
-            ch1, ch2 = img[:, :half_w].astype(float), img[:, half_w:].astype(float)
-            ch1_norm = (ch1 - ch1.min()) / (ch1.max() - ch1.min() + 1e-8)
-            ch2_norm = (ch2 - ch2.min()) / (ch2.max() - ch2.min() + 1e-8)
-            img_display = np.hstack((ch1_norm, ch2_norm))
+            L, R = img[:, :half_w].astype(float), img[:, half_w:].astype(float)
+            L_norm = (L - L.min()) / (L.max() - L.min() + 1e-8)
+            R_norm = (R - R.min()) / (R.max() - R.min() + 1e-8)
+            ch1_norm, ch2_norm = (L_norm, R_norm) if str(channel).upper() == "L" else (R_norm, L_norm)
+            img_display = np.hstack((L_norm, R_norm))
         else:
             half_w = w
             ch1_norm = (img.astype(float) - img.min()) / (img.max() - img.min() + 1e-8)
@@ -918,14 +957,15 @@ class BeadRegistrar:
         if len(pts) % 2 != 0: pts = pts[:-1]
         if len(pts) < 6: raise ValueError("Affine transform requires at least 3 pairs (6 points).")
 
-        pts_ch1, pts_ch2 = [], []
+        pts_L, pts_R = [], []
         for i in range(0, len(pts), 2):
             p1, p2 = list(pts[i]), list(pts[i+1])
             if p1[0] > p2[0]: p1, p2 = p2, p1
             if p2[0] >= half_w: p2[0] -= half_w
-            pts_ch1.append(p1); pts_ch2.append(p2)
+            pts_L.append(p1); pts_R.append(p2)
 
-        tform = ski_transform.estimate_transform('affine', src=np.array(pts_ch2), dst=np.array(pts_ch1))
+        pts_ref, pts_mov = (pts_L, pts_R) if str(channel).upper() == "L" else (pts_R, pts_L)
+        tform = ski_transform.estimate_transform('affine', src=np.array(pts_ref), dst=np.array(pts_mov))
         matrix = tform.params.astype(np.float64)
 
         os.makedirs(save_dir, exist_ok=True)
@@ -937,6 +977,8 @@ class BeadRegistrar:
 class MaskEditor:
     """Interactive Mask Editor GUI component."""
     def __init__(self, mask, bf_img=None, fl_img=None, image_dict=None, rect_width=14, alpha=0.4, outline_alpha=0.7):
+        from matplotlib.widgets import Slider
+
         conflicting_keys = ['f', 'c', 'r', 'z', 'a', 'p', 'x', 'd', '+', '-', '=']
         for param in plt.rcParams:
             if param.startswith('keymap.'):
@@ -946,7 +988,8 @@ class MaskEditor:
 
         if mask.ndim == 3:
             collapsed = np.zeros(mask.shape[1:], dtype=np.int32)
-            for idx in range(mask.shape[0]): collapsed[mask[idx] > 0] = idx + 1
+            for idx in range(mask.shape[0]):
+                collapsed[mask[idx] > 0] = idx + 1
             self.mask = ImageProcessor.separate_diagonal_pixels(collapsed)
         else:
             self.mask = ImageProcessor.separate_diagonal_pixels(mask.copy().astype(np.int32))
@@ -957,17 +1000,22 @@ class MaskEditor:
         self.image_dict = {}
         if image_dict and isinstance(image_dict, dict):
             for k, v in image_dict.items():
-                if v is not None: self.image_dict[k] = v
+                if v is not None:
+                    self.image_dict[k] = v
         if not self.image_dict:
-            if bf_img is not None: self.image_dict["Brightfield"] = bf_img
-            if fl_img is not None: self.image_dict["Fluorescence"] = fl_img
+            if bf_img is not None:
+                self.image_dict["Brightfield"] = bf_img
+            if fl_img is not None:
+                self.image_dict["Fluorescence"] = fl_img
 
         self.current_img_key = list(self.image_dict.keys())[0] if self.image_dict else "None"
 
         self.history, self.current_points = [], []
-        self.rect_width, self.alpha, self.outline_alpha = rect_width, alpha, outline_alpha
+        self.rect_width = int(max(2, round(rect_width)))
+        self.alpha, self.outline_alpha = alpha, outline_alpha
         self.press_pos, self.last_pos, self.press_button, self.is_dragging = None, None, None, False
         self.rect_patch = None
+        self.capsule_preview_patch = None
 
         self.fig, (self.ax_ref, self.ax) = plt.subplots(1, 2, figsize=(14, 8), sharex=True, sharey=True)
         self.fig.subplots_adjust(top=0.80, bottom=0.05, left=0.05, right=0.98, wspace=0.05)
@@ -979,14 +1027,32 @@ class MaskEditor:
                 pass
 
         if len(self.image_dict) > 1:
-            self.ax_menu = self.fig.add_axes([0.35, 0.83, 0.30, 0.12], facecolor='#f0f0f0')
+            self.ax_menu = self.fig.add_axes([0.12, 0.83, 0.28, 0.11], facecolor='#f0f0f0')
             self.ax_menu.set_zorder(999)
             self.img_selector = RadioButtons(self.ax_menu, list(self.image_dict.keys()), active=0)
-            
             for lbl in self.img_selector.labels:
                 lbl.set_fontsize(9)
-                
             self.img_selector.on_clicked(self.on_switch_image)
+            slider_rect = [0.56, 0.865, 0.34, 0.035]
+        else:
+            slider_rect = [0.35, 0.865, 0.38, 0.035]
+
+        # Interactive slider for capsule cell diameter (width in pixels)
+        self.ax_width_slider = self.fig.add_axes(slider_rect, facecolor='#f0f0f0')
+        self.ax_width_slider.set_zorder(999)
+        max_slider_width = max(60, self.rect_width * 2)
+        self.width_slider = Slider(
+            ax=self.ax_width_slider,
+            label="Capsule Width (px) ",
+            valmin=2,
+            valmax=max_slider_width,
+            valinit=self.rect_width,
+            valstep=1,
+            valfmt="%d px"
+        )
+        self.width_slider.label.set_fontsize(9)
+        self.width_slider.valtext.set_fontsize(9)
+        self.width_slider.on_changed(self.on_width_slider_changed)
 
         self._redraw()
         self.fig.canvas.mpl_connect("button_press_event", self.on_press)
@@ -1012,6 +1078,42 @@ class MaskEditor:
         else:
             plt.show(block=True)
 
+    def on_width_slider_changed(self, val):
+        self.rect_width = int(max(2, round(val)))
+        self._refresh_line()
+        self._set_title()
+
+    def set_capsule_width(self, new_width):
+        clamped = int(np.clip(round(new_width), self.width_slider.valmin, self.width_slider.valmax))
+        if clamped != self.rect_width:
+            self.width_slider.set_val(clamped)
+        else:
+            self._refresh_line()
+            self._set_title()
+
+    @staticmethod
+    def _build_capsule_vertices(p1, p2, width):
+        p1 = np.asarray(p1, dtype=float)
+        p2 = np.asarray(p2, dtype=float)
+        radius = max(1.0, width / 2.0)
+        vec = p2 - p1
+        length = np.linalg.norm(vec)
+        if length < 1e-6:
+            angles = np.linspace(0, 2 * np.pi, 48, endpoint=False)
+            return np.column_stack([p1[0] + radius * np.cos(angles), p1[1] + radius * np.sin(angles)])
+
+        theta = np.arctan2(vec[1], vec[0])
+        arc_angles = np.linspace(-np.pi / 2, np.pi / 2, 24)
+        cap2 = np.column_stack([
+            p2[0] + radius * np.cos(theta + arc_angles),
+            p2[1] + radius * np.sin(theta + arc_angles)
+        ])
+        cap1 = np.column_stack([
+            p1[0] + radius * np.cos(theta + np.pi + arc_angles),
+            p1[1] + radius * np.sin(theta + np.pi + arc_angles)
+        ])
+        return np.vstack([cap2, cap1])
+
     def on_switch_image(self, label):
         self.current_img_key = label
         self._redraw()
@@ -1036,7 +1138,11 @@ class MaskEditor:
         self.ax.set_xticks([]); self.ax.set_yticks([])
 
     def _set_title(self):
-        self.fig.suptitle("Left-Drag: Lasso | Right-Drag: Delete Box | C: Cut | A: Add | P: Poly | F: Fit | R: Reject | Z: Undo | D: Done", fontsize=9, y=0.98)
+        self.fig.suptitle(
+            f"Left-Drag: Lasso | Right-Drag: Delete Box | C: Cut | A: Add | P: Poly | F: Fit | R: Reject | Z: Undo | +/-: Width ({self.rect_width} px) | D: Done",
+            fontsize=9,
+            y=0.98
+        )
         self.fig.canvas.draw_idle()
 
     def on_press(self, event):
@@ -1057,26 +1163,37 @@ class MaskEditor:
         if abs(x1 - x0) > 3 or abs(y1 - y0) > 3:
             if not self.is_dragging:
                 self.is_dragging = True
-                if self.press_button == 1: self.current_points = [self.press_pos, (x1, y1)]; self._refresh_line()
+                if self.press_button == 1:
+                    self.current_points = [self.press_pos, (x1, y1)]
+                    self._refresh_line()
             else:
-                if self.press_button == 1: self.current_points.append((x1, y1)); self._refresh_line()
-            
+                if self.press_button == 1:
+                    self.current_points.append((x1, y1))
+                    self._refresh_line()
+
             if self.press_button == 3:
                 xmin, xmax = min(x0, x1), max(x0, x1)
                 ymin, ymax = min(y0, y1), max(y0, y1)
-                if self.rect_patch is not None: self.rect_patch.remove()
-                self.rect_patch = patches.Rectangle((xmin, ymin), xmax - xmin, ymax - ymin, linewidth=1.5, edgecolor="red", facecolor="red", alpha=0.3, linestyle="--")
+                if self.rect_patch is not None:
+                    self.rect_patch.remove()
+                self.rect_patch = patches.Rectangle(
+                    (xmin, ymin), xmax - xmin, ymax - ymin,
+                    linewidth=1.5, edgecolor="red", facecolor="red", alpha=0.3, linestyle="--"
+                )
                 self.ax.add_patch(self.rect_patch)
                 self.fig.canvas.draw_idle()
 
     def on_release(self, event):
         if self.press_pos is None: return
-        if self.rect_patch is not None: self.rect_patch.remove(); self.rect_patch = None
+        if self.rect_patch is not None:
+            self.rect_patch.remove()
+            self.rect_patch = None
         release_x = event.xdata if event.xdata is not None else self.last_pos[0]
         release_y = event.ydata if event.ydata is not None else self.last_pos[1]
 
         if self.is_dragging:
-            if self.press_button == 1: self.add_polygon_contour()
+            if self.press_button == 1:
+                self.add_polygon_contour()
             elif self.press_button == 3:
                 x0, y0 = self.press_pos
                 x1, y1 = release_x, release_y
@@ -1087,7 +1204,8 @@ class MaskEditor:
                 labels_to_delete = set(np.unique(sub_region)) - {0}
                 if labels_to_delete:
                     self._save_history()
-                    for label_id in labels_to_delete: self.mask[self.mask == label_id] = 0
+                    for label_id in labels_to_delete:
+                        self.mask[self.mask == label_id] = 0
                     self.mask = ImageProcessor.separate_diagonal_pixels(self.mask)
                     self._redraw()
         elif not self.is_dragging and self.press_button == 1:
@@ -1100,6 +1218,10 @@ class MaskEditor:
         self._draw_base()
         self.line_artist, = self.ax.plot([], [], "w-", linewidth=1.5)
         self.point_artist, = self.ax.plot([], [], "wo", markersize=4)
+        self.capsule_preview_patch = patches.Polygon(
+            [[0, 0]], closed=True, fill=False, edgecolor="cyan", linestyle="--", linewidth=1.5, visible=False
+        )
+        self.ax.add_patch(self.capsule_preview_patch)
         self._refresh_line()
         self._set_title()
 
@@ -1107,6 +1229,15 @@ class MaskEditor:
         xs, ys = zip(*self.current_points) if self.current_points else ([], [])
         self.line_artist.set_data(xs, ys)
         self.point_artist.set_data(xs, ys)
+        if self.capsule_preview_patch is not None:
+            if len(self.current_points) == 2:
+                verts = self._build_capsule_vertices(
+                    self.current_points[0], self.current_points[1], self.rect_width
+                )
+                self.capsule_preview_patch.set_xy(verts)
+                self.capsule_preview_patch.set_visible(True)
+            else:
+                self.capsule_preview_patch.set_visible(False)
         self.fig.canvas.draw_idle()
 
     def on_key(self, event):
@@ -1117,13 +1248,14 @@ class MaskEditor:
         elif event.key == "r": self.reject_selected_masks()
         elif event.key == "z": self.undo()
         elif event.key == "x": self.current_points = []; self._refresh_line()
-        elif event.key in ["-", "_"]: self.rect_width = max(2, self.rect_width - 2); self._set_title()
-        elif event.key in ["+", "="]: self.rect_width += 2; self._set_title()
+        elif event.key in ["-", "_"]: self.set_capsule_width(self.rect_width - 1)
+        elif event.key in ["+", "="]: self.set_capsule_width(self.rect_width + 1)
         elif event.key == "d": plt.close(self.fig)
 
     def _save_history(self):
         self.history.append(self.mask.copy())
-        if len(self.history) > 15: self.history.pop(0)
+        if len(self.history) > 15:
+            self.history.pop(0)
 
     def commit_cut(self):
         if len(self.current_points) < 2: return
@@ -1148,12 +1280,13 @@ class MaskEditor:
                     self.mask[pieces == piece_id] = max_label
                 cuts_performed += 1
 
-        if cuts_performed > 0: 
+        if cuts_performed > 0:
             self.mask = ImageProcessor.separate_diagonal_pixels(self.mask)
             self.current_points = []
             self._redraw()
         else:
-            if self.history: self.history.pop()
+            if self.history:
+                self.history.pop()
 
     def add_new_mask(self):
         if len(self.current_points) == 2:
@@ -1170,7 +1303,8 @@ class MaskEditor:
             canvas = np.zeros(self.mask.shape, dtype=np.uint8)
             cv2.fillPoly(canvas, [pts], color=1)
             new_shape = canvas.astype(bool)
-        else: return
+        else:
+            return
 
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         forbidden_zone = cv2.dilate((self.mask > 0).astype(np.uint8), kernel, iterations=1)
@@ -1207,12 +1341,14 @@ class MaskEditor:
 
     def fit_and_add_cell_shape(self):
         if len(self.current_points) < 2: return
-        new_shape = ImageProcessor.fit_and_generate_cell_shape(self.current_points, self.mask.shape)
+        new_shape = ImageProcessor.fit_and_generate_cell_shape(
+            self.current_points, self.mask.shape, radius_hint=self.rect_width / 2.0
+        )
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         forbidden_zone = cv2.dilate((self.mask > 0).astype(np.uint8), kernel, iterations=1)
         new_region = new_shape & (forbidden_zone == 0)
         if not np.any(new_region): return
-            
+
         self._save_history()
         new_label = int(self.mask.max()) + 1
         self.mask[new_region] = new_label
@@ -1231,7 +1367,8 @@ class MaskEditor:
             r, c = int(round(pt[1])), int(round(pt[0]))
             if 0 <= r < h and 0 <= c < w:
                 lbl = self.mask[r, c]
-                if lbl != 0: labels_to_reject.add(lbl)
+                if lbl != 0:
+                    labels_to_reject.add(lbl)
         elif len(self.current_points) == 2:
             pts = np.round(np.array(self.current_points)).astype(np.int32)
             canvas = np.zeros(self.mask.shape, dtype=np.uint8)
@@ -1246,7 +1383,7 @@ class MaskEditor:
         if not labels_to_reject: return
 
         self._save_history()
-        for lbl in labels_to_reject: 
+        for lbl in labels_to_reject:
             self.mask[self.mask == lbl] = 0
         self.mask = ImageProcessor.separate_diagonal_pixels(self.mask)
         self.current_points = []
@@ -1287,6 +1424,8 @@ class AnalysisPipeline:
         self.overwrite = getattr(params, 'overwrite', True)
         self.use_otsu = getattr(params, 'use_otsu', 'False')
         self.cell_fitting = getattr(params, 'cell_fitting', False)
+        self.delta_length = float(getattr(params, 'delta_length', getattr(params, 'delta_length_px', 0.0)))
+        self.delta_width = float(getattr(params, 'delta_width', getattr(params, 'delta_width_px', 0.0)))
         self.area_filter = int(getattr(params, 'area_filter', 100))
         self.eccentricity_filter = float(getattr(params, 'eccentricity_filter', 0.0))
         self.inv_bf = getattr(params, 'inv_bf', False)
@@ -1468,11 +1607,17 @@ class AnalysisPipeline:
         return mask
 
     def get_transformation_matrix(self):
-        tmat_candidates = [
-            getattr(self, 'tmats_path', None),
+        raw_tmat_path = getattr(self, 'tmats_path', None)
+        tmat_candidates = []
+        if raw_tmat_path:
+            tmat_candidates.append(raw_tmat_path)
+            if not os.path.isabs(raw_tmat_path) and getattr(self, 'config_dir', ''):
+                tmat_candidates.append(os.path.join(self.config_dir, raw_tmat_path))
+
+        tmat_candidates.extend([
             os.path.join(self.config_dir, "transformation_matrix.npy") if getattr(self, 'config_dir', '') else None,
             os.path.join(self.save_dir, "transformation_matrix.npy"),
-        ]
+        ])
 
         # Also walk up to 4 parent directories from the video path (e.g. field -> Sample -> Date -> ConfigDir)
         if self.video_path:
@@ -1496,22 +1641,38 @@ class AnalysisPipeline:
             if norm_cand in seen:
                 continue
             seen.add(norm_cand)
-            if os.path.exists(norm_cand):
+            if os.path.isfile(norm_cand):
                 try:
-                    tmats = np.load(norm_cand)
+                    if norm_cand.lower().endswith(".mat"):
+                        mat_data = sio.loadmat(norm_cand)
+                        if "T_matrix" in mat_data:
+                            tmats = np.asarray(mat_data["T_matrix"], dtype=np.float64).T
+                        else:
+                            continue
+                    else:
+                        tmats = np.load(norm_cand)
                     if isinstance(tmats, np.ndarray) and tmats.shape == (3, 3):
-                        print(f"[AnalysisPipeline] Loaded shared transformation matrix from '{norm_cand}'.", flush=True)
+                        print(f"[AnalysisPipeline] Loaded transformation matrix from '{norm_cand}'.", flush=True)
                         return np.ascontiguousarray(tmats, dtype=np.float64)
                 except Exception as e:
                     print(f"[AnalysisPipeline] Error reading '{norm_cand}': {e}", flush=True)
 
-        print("[AnalysisPipeline] WARNING: No valid 3x3 transformation_matrix.npy found.", flush=True)
+        print("[AnalysisPipeline] WARNING: No valid 3x3 transformation matrix found.", flush=True)
         return None
 
     def process_brightfield(self, raw_shape, sr, tmats):
         bf_sum, bf_cropped, bf_R_cropped = None, None, None
-        if self.bf_path and os.path.exists(self.bf_path):
-            bf_img = img_as_float64(io.imread(self.bf_path))
+        if self.bf_path:
+            norm_bf_path = os.path.normpath(os.path.abspath(self.bf_path))
+            if not os.path.exists(norm_bf_path) and os.name == "nt" and not norm_bf_path.startswith("\\\\?\\"):
+                ext_bf_path = "\\\\?\\" + norm_bf_path
+                if os.path.exists(ext_bf_path):
+                    norm_bf_path = ext_bf_path
+            if not os.path.exists(norm_bf_path):
+                print(f"[AnalysisPipeline] WARNING: Brightfield path does not exist: '{norm_bf_path}' (raw: '{self.bf_path}')", flush=True)
+                return bf_sum, bf_cropped, bf_R_cropped
+            print(f"[AnalysisPipeline] Loading Brightfield image from: '{norm_bf_path}'", flush=True)
+            bf_img = img_as_float64(io.imread(norm_bf_path))
             bf_sum = np.sum(bf_img, axis=0) if bf_img.ndim == 3 else bf_img
             
             bf_height, bf_width = bf_sum.shape[0], bf_sum.shape[1]
@@ -1534,9 +1695,9 @@ class AnalysisPipeline:
                             R_reg[R_reg == 0] = mean_r
                             bf_overlay_full = (L_bf_full + R_reg) / 2.0
                         else:
-                            # tmats from sr.register(R, L) is the backward map (R -> L); warping L -> R requires tform.inverse
+                            # tmats from sr.register(R, L) is already the backward map (R -> L) for ski_transform.warp
                             mean_l = float(np.mean(L_bf_full))
-                            L_reg = ski_transform.warp(L_bf_full, tform.inverse, mode="constant", cval=mean_l, preserve_range=True)
+                            L_reg = ski_transform.warp(L_bf_full, tform, mode="constant", cval=mean_l, preserve_range=True)
                             L_reg[L_reg == 0] = mean_l
                             bf_overlay_full = (R_bf_full + L_reg) / 2.0
                         print("[DEBUG BF] Applied scikit-image AffineTransform successfully.", flush=True)
@@ -1646,6 +1807,11 @@ class AnalysisPipeline:
         res = optimize.least_squares(residuals_capsule, p0, args=(x_data, y_data), bounds=(lower_bounds, upper_bounds))
         R_fit, L_fit, xc_fit, yc_fit, theta_fit = res.x
         fit_error = np.sqrt(np.mean(res.fun**2))
+
+        use_fitted_mask = (str(self.cell_fitting).lower() in ['true', '1', 't', 'y'] or self.cell_fitting is True)
+        if use_fitted_mask and (self.delta_length != 0.0 or self.delta_width != 0.0):
+            R_fit = max(0.5, R_fit + self.delta_width / 2.0)
+            L_fit = max(0.0, L_fit + self.delta_length - self.delta_width)
         
         scale_factor = 1e9 if self.pxsize < 1e-4 else 1000
         cell_length = (2 * R_fit + L_fit) * self.pxsize * scale_factor
@@ -1721,10 +1887,13 @@ class AnalysisPipeline:
             
         start_idx = max(0, mask_indices[0] - 5)
         end_idx = min(len(mask_line_values), mask_indices[-1] + 5 + 1)
+        cell_start_rel = mask_indices[0] - start_idx
+        cell_end_rel = mask_indices[-1] - start_idx
         
         return {
             'all_rr_valid': all_rr_valid, 'all_cc_valid': all_cc_valid,
             'start_idx': start_idx, 'end_idx': end_idx,
+            'cell_start_rel': cell_start_rel, 'cell_end_rel': cell_end_rel,
             'skeleton_mask': skeleton_mask, 'slope': slope, 'intercept': intercept
         }
 
@@ -1735,6 +1904,7 @@ class AnalysisPipeline:
         skel = self.extract_skeleton_centerlines(fitted_mask, num_lines=5, spacing=1)
         all_rr_valid, all_cc_valid = skel['all_rr_valid'], skel['all_cc_valid']
         start_idx, end_idx = skel['start_idx'], skel['end_idx']
+        cell_start_rel, cell_end_rel = skel['cell_start_rel'], skel['cell_end_rel']
 
         tmats = self.get_transformation_matrix()
 
@@ -1752,13 +1922,8 @@ class AnalysisPipeline:
                 pts_src = np.column_stack((all_cc_valid.ravel(), all_rr_valid.ravel()))
                 
                 # Correct point coordinate transformation logic:
-                # tform maps R -> L coordinates.
-                # To transform L -> R points, use tform.inverse.
-                # To transform R -> L points, use tform.
-                if self.channel == "L":
-                    pts_target = tform.inverse(pts_src) if ch_label == "R" else pts_src
-                else:
-                    pts_target = tform(pts_src) if ch_label == "L" else pts_src
+                # tform maps self.channel (ref) -> other_channel (mov) coordinates.
+                pts_target = tform(pts_src) if ch_label != self.channel else pts_src
 
                 rr_chan = np.clip(np.round(pts_target[:, 1]).astype(int), 0, raw_img.shape[0] - 1).reshape(all_rr_valid.shape)
                 cc_chan = np.clip(np.round(pts_target[:, 0]).astype(int), 0, raw_img.shape[1] - 1).reshape(all_cc_valid.shape)
@@ -1830,6 +1995,7 @@ class AnalysisPipeline:
             plt.fill_between(stats['x_half'], stats['mean_left'] - stats['sem_left'], stats['mean_left'] + stats['sem_left'], color=color_l, alpha=0.2)
             plt.plot(stats['x_half'], stats['mean_right'], label="Right Half (Flipped)", color=color_r)
             plt.fill_between(stats['x_half'], stats['mean_right'] - stats['sem_right'], stats['mean_right'] + stats['sem_right'], color=color_r, alpha=0.2)
+            plt.axvline(cell_start_rel, color='grey', linestyle='--', linewidth=1.2, label='Cell Boundary')
             plt.title(f"Channel {ch_label}: Left Half vs Right Half Profile")
             plt.xlabel("Pixel Distance from Edge/Center")
             plt.ylabel("Fluorescence Intensity")
@@ -1841,6 +2007,8 @@ class AnalysisPipeline:
             plt.figure(figsize=(10, 5))
             plt.plot(stats['x_full'], stats['mean_full'], label=f"Channel {ch_label}", color=color_full)
             plt.fill_between(stats['x_full'], stats['mean_full'] - stats['sem_full'], stats['mean_full'] + stats['sem_full'], color=color_full, alpha=0.2)
+            plt.axvline(cell_start_rel, color='grey', linestyle='--', linewidth=1.2, label='Cell Boundary')
+            plt.axvline(cell_end_rel, color='grey', linestyle='--', linewidth=1.2)
             plt.title(f"Channel {ch_label}: Full Length Line Profile")
             plt.xlabel("Pixel Distance along Centerline")
             plt.ylabel("Fluorescence Intensity")
@@ -1849,8 +2017,11 @@ class AnalysisPipeline:
             plt.savefig(os.path.join(save_dir, f"full_length_line_profile_{ch_label}.png"))
             plt.close()
 
+            center_idx = stats['rr_chan'].shape[0] // 2
             df = pd.DataFrame({
                 "Pixel_Index": stats['x_full'],
+                "Centerline_X": stats['cc_chan'][center_idx, start_idx:end_idx],
+                "Centerline_Y": stats['rr_chan'][center_idx, start_idx:end_idx],
                 f"Channel_{ch_label}_Line_-2": stats['cropped'][0],
                 f"Channel_{ch_label}_Line_-1": stats['cropped'][1],
                 f"Channel_{ch_label}_Line_0": stats['cropped'][2],
@@ -1882,6 +2053,8 @@ class AnalysisPipeline:
             plt.fill_between(stats_L['x_full'], stats_L['mean_full'] - stats_L['sem_full'], stats_L['mean_full'] + stats_L['sem_full'], color="green", alpha=0.2)
             plt.plot(stats_R['x_full'], stats_R['mean_full'], label="Channel R", color="red")
             plt.fill_between(stats_R['x_full'], stats_R['mean_full'] - stats_R['sem_full'], stats_R['mean_full'] + stats_R['sem_full'], color="red", alpha=0.2)
+            plt.axvline(cell_start_rel, color='grey', linestyle='--', linewidth=1.2, label='Cell Boundary')
+            plt.axvline(cell_end_rel, color='grey', linestyle='--', linewidth=1.2)
             plt.title("Full Cell Profile: Channel L vs Channel R")
             plt.xlabel("Pixel Distance along Centerline")
             plt.ylabel("Fluorescence Intensity")
@@ -1997,21 +2170,33 @@ class AnalysisPipeline:
         if overwrite_enabled and os.path.exists(self.save_dir):
             FileHandler.delete_folders(os.path.join(self.save_dir, "cell_*"))
 
-        if self.bead_path:
+        # 1. Check if an explicit transformation matrix file was provided first
+        explicit_tmat = getattr(self, 'tmats_path', '')
+        has_explicit_file = bool(
+            explicit_tmat and (
+                os.path.isfile(explicit_tmat) or
+                (not os.path.isabs(explicit_tmat) and getattr(self, 'config_dir', '') and os.path.isfile(os.path.join(self.config_dir, explicit_tmat)))
+            )
+        )
+
+        tmats = self.get_transformation_matrix() if has_explicit_file else None
+
+        # 2. Fall back to bead_path or directory search if no explicit matrix file was loaded
+        if tmats is None and self.bead_path:
             bead_dir = self.bead_path if os.path.isdir(self.bead_path) else os.path.dirname(os.path.abspath(self.bead_path or "."))
             target_tmat_path = os.path.join(bead_dir, "transformation_matrix.npy")
             if not os.path.exists(target_tmat_path):
                 registrar = BeadRegistrar()
                 if str(self.manual_registration).lower() in ['true', '1', 't', 'y']:
-                    registrar.interactive_manual_registration(self.bead_path, bead_dir, int(self.manual_pairs))
+                    registrar.interactive_manual_registration(self.bead_path, bead_dir, int(self.manual_pairs), channel=self.channel)
                 else:
                     registrar.calculate_transformation(self.bead_path, bead_dir, self.channel)
             self.tmats_path = target_tmat_path
+            tmats = self.get_transformation_matrix()
 
-        # 1. Always check existing matrix in config_dir / tmats_path / save_dir FIRST
-        tmats = self.get_transformation_matrix()
+        if tmats is None:
+            tmats = self.get_transformation_matrix()
 
-        # 2. Only calculate from bead_path if no matrix exists, and save it to the config directory
         if tmats is None and self.bead_path:
             if self.tmats_path and os.path.dirname(os.path.abspath(self.tmats_path)):
                 tmat_save_dir = os.path.dirname(os.path.abspath(self.tmats_path))
@@ -2023,7 +2208,7 @@ class AnalysisPipeline:
             os.makedirs(tmat_save_dir, exist_ok=True)
             registrar = BeadRegistrar()
             if str(self.manual_registration).lower() in ['true', '1', 't', 'y']:
-                registrar.interactive_manual_registration(self.bead_path, tmat_save_dir, int(self.manual_pairs))
+                registrar.interactive_manual_registration(self.bead_path, tmat_save_dir, int(self.manual_pairs), channel=self.channel)
             else:
                 registrar.calculate_transformation(self.bead_path, tmat_save_dir, self.channel)
 
@@ -2065,7 +2250,16 @@ class AnalysisPipeline:
         fl_avg = np.mean(target_chan[:int(getattr(self.args, 'frame_avg', 5))], axis=0).astype(np.uint16) if target_chan is not None else None
 
         mask_type = getattr(self.args, 'mask_type', 'AI')
-        img_for_masking = bf_cropped if (mask_type == "BF" and bf_cropped is not None) else fl_avg
+        if mask_type == "BF":
+            if bf_cropped is None:
+                raise FileNotFoundError(
+                    f"mask_type='BF' was requested, but no valid brightfield image could be loaded from bf_path='{self.bf_path}'."
+                )
+            img_for_masking = bf_cropped
+            print(f"[AnalysisPipeline] Segmentation input: Brightfield image (shape={img_for_masking.shape})", flush=True)
+        else:
+            img_for_masking = fl_avg
+            print(f"[AnalysisPipeline] Segmentation input: Fluorescence average ({self.channel}, shape={img_for_masking.shape if img_for_masking is not None else None})", flush=True)
 
         if mask_type in ["AI", "BF", "FL_AI"]:
             if self.model_type == "omnitorch":
@@ -2301,6 +2495,8 @@ class AnalysisPipeline:
             bg_R = R_avg[mask_r_global == 0]
             global_median_bgs["R"] = float(np.median(bg_R)) if len(bg_R) > 0 else 0.0
 
+        use_fitted_mask = (str(self.cell_fitting).lower() in ['true', '1', 't', 'y'] or self.cell_fitting is True)
+
         for obj_num, obj in enumerate(objects, start=1):
             if obj.area < self.area_filter or getattr(obj, 'eccentricity', 0.0) < self.eccentricity_filter: 
                 continue
@@ -2310,72 +2506,11 @@ class AnalysisPipeline:
             cell_mask_ref = (labels == obj.label).astype(np.uint8)
             single_fit_mask = np.zeros_like(cell_mask_ref, dtype=np.uint8)
 
-            single_mask_l = cell_mask_ref if self.channel == "L" else ImageProcessor.transform_mask(cell_mask_ref, tmats, src_channel=self.channel, dst_channel="L", ref_channel=self.channel)
-            single_mask_r = cell_mask_ref if self.channel == "R" else ImageProcessor.transform_mask(cell_mask_ref, tmats, src_channel=self.channel, dst_channel="R", ref_channel=self.channel)
-
-            mask_stack_l_list.append(single_mask_l)
-            mask_stack_r_list.append(single_mask_r)
-
-            tifffile.imwrite(f"{cell_dir}/single_cell_mask.tif", (cell_mask_ref * 255).astype(np.uint8))
-            tifffile.imwrite(f"{cell_dir}/single_cell_mask_L.tif", (single_mask_l * 255).astype(np.uint8))
-            tifffile.imwrite(f"{cell_dir}/single_cell_mask_R.tif", (single_mask_r * 255).astype(np.uint8))
-
-            mat_data = {
-                'cell_num': obj_num,
-                'area': obj.area,
-                'centroid': obj.centroid,
-                'bbox': obj.bbox,
-                'cell_mask': cell_mask_ref.astype(np.float64),
-                'major_axis_length': getattr(obj, 'major_axis_length', 0),
-                'minor_axis_length': getattr(obj, 'minor_axis_length', 0),
-                'eccentricity': getattr(obj, 'eccentricity', 0),
-                'orientation': getattr(obj, 'orientation', 0)
-            }
-
-            obj_data = {prop: getattr(obj, prop) for prop in ['label', 'area', 'bbox', 'centroid', 'eccentricity', 'major_axis_length', 'minor_axis_length', 'orientation', 'solidity', 'perimeter'] if hasattr(obj, prop)}
-            extracted_intensities = {}
-
-            for chan_name, chan_data in [("L", L_chan), ("R", R_chan)]:
-                if chan_data is not None:
-                    curr_cell_mask = single_mask_l if chan_name == "L" else single_mask_r
-                    intensities = [np.mean(frame[curr_cell_mask > 0]) if np.any(curr_cell_mask > 0) else 0 for frame in chan_data]
-                    extracted_intensities[chan_name] = intensities
-                    chan_avg = np.mean(chan_data[:int(getattr(self.args, 'frame_avg', 5))], axis=0)
-                    mask_pixels = chan_avg[curr_cell_mask > 0]
-                    obj_data[f'mean_intensity_{chan_name}'] = float(np.mean(mask_pixels)) if len(mask_pixels) > 0 else 0.0
-                    obj_data[f'total_intensity_{chan_name}'] = float(np.sum(mask_pixels)) if len(mask_pixels) > 0 else 0.0
-                    obj_data[f'global_median_bg_{chan_name}'] = global_median_bgs.get(chan_name, 0.0)
-
-                    masked_roi_img = chan_avg.astype(np.uint16).copy()
-                    bg_mask = (curr_cell_mask == 0)
-                    if np.any(bg_mask): masked_roi_img[bg_mask] = np.mean(masked_roi_img[bg_mask])
-                    tifffile.imwrite(f"{cell_dir}/cellmasked_{chan_name}.tif", masked_roi_img, imagej=True)
-                    io.imsave(f"{cell_dir}/cellmasked_{chan_name}.png", cv2.normalize(masked_roi_img, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8), check_contrast=False)
-
-                    frames_x = np.arange(len(intensities))
-                    pd.DataFrame({'Frame': frames_x, 'Intensity': intensities}).to_csv(f"{cell_dir}/raw_intensity_{chan_name}.csv", index=False)
-                    fit_quality = IntensityAnalyzer.plot_intensity([frames_x, intensities], chan_name, obj_num, len(intensities), cell_dir)
-
-                    fit_rows = []
-                    model_names = ["Single Exp", "Double Exp", "Triple Exp"]
-                    for i, fit_res in enumerate(fit_quality):
-                        if fit_res != 0:
-                            params, rchisq = fit_res
-                            row = {'Model': model_names[i], 'Reduced_ChiSq': rchisq, 'Status': 'Success'}
-                            if len(params) >= 2: row.update({'A': params[0], 'k': params[1]})
-                            if len(params) >= 4: row.update({'A1': params[2], 'k1': params[3]})
-                            if len(params) >= 6: row.update({'A2': params[4], 'k2': params[5]})
-                            fit_rows.append(row)
-                        else:
-                            fit_rows.append({'Model': model_names[i], 'Status': 'Fit Failed'})
-                    pd.DataFrame(fit_rows).to_csv(f"{cell_dir}/intensity_fit_params_{chan_name}.csv", index=False)
-
+            # 1. Fit the capsule outline FIRST so the fitted mask is ready for intensity extraction
             fit_result, x_fit, y_fit = self.fit_cell(cell_mask_ref, obj_num, self.channel, cell_dir)
             if fit_result:
                 all_fit_results.append(fit_result)
                 fit_outlines[obj_num] = (x_fit, y_fit)
-                mat_data['fit_length_nm'] = fit_result['Length_nm']
-                mat_data['fit_width_nm'] = fit_result['Width_nm']
 
                 pts = np.round(np.column_stack((x_fit, y_fit))).astype(np.int32)
 
@@ -2389,18 +2524,123 @@ class AnalysisPipeline:
                 all_fits_mask[available_region] = 255
 
                 cv2.fillPoly(single_fit_mask, [pts], color=1)
+                single_fit_mask = ImageProcessor.separate_diagonal_pixels(single_fit_mask)
 
-                single_mask_file = f"{cell_dir}/single_cell_mask.tif"
+            # 2. Use the fitted mask when cell_fitting is True (with fallback to original mask if a fit fails)
+            active_mask_ref = single_fit_mask if (use_fitted_mask and np.any(single_fit_mask > 0)) else cell_mask_ref
+            active_props = measure.regionprops(active_mask_ref)
+            active_obj = active_props[0] if active_props else obj
+
+            single_mask_l = active_mask_ref if self.channel == "L" else ImageProcessor.transform_mask(active_mask_ref, tmats, src_channel=self.channel, dst_channel="L", ref_channel=self.channel)
+            single_mask_r = active_mask_ref if self.channel == "R" else ImageProcessor.transform_mask(active_mask_ref, tmats, src_channel=self.channel, dst_channel="R", ref_channel=self.channel)
+
+            mask_stack_l_list.append(single_mask_l)
+            mask_stack_r_list.append(single_mask_r)
+
+            tifffile.imwrite(f"{cell_dir}/single_cell_mask.tif", (active_mask_ref * 255).astype(np.uint8))
+            tifffile.imwrite(f"{cell_dir}/single_cell_mask_L.tif", (single_mask_l * 255).astype(np.uint8))
+            tifffile.imwrite(f"{cell_dir}/single_cell_mask_R.tif", (single_mask_r * 255).astype(np.uint8))
+
+            if fit_result:
                 try:
-                    self.line_profile(fitted_mask_file=single_mask_file, save_dir=cell_dir)
+                    self.line_profile(fitted_mask_file=f"{cell_dir}/single_cell_mask.tif", save_dir=cell_dir)
                 except Exception as e:
                     print(f"Line profile error obj {obj_num}: {e}", flush=True)
+
+            mat_data = {
+                'cell_num': obj_num,
+                'area': active_obj.area,
+                'centroid': active_obj.centroid,
+                'bbox': active_obj.bbox,
+                'cell_mask': active_mask_ref.astype(np.float64),
+                'major_axis_length': getattr(active_obj, 'major_axis_length', 0),
+                'minor_axis_length': getattr(active_obj, 'minor_axis_length', 0),
+                'eccentricity': getattr(active_obj, 'eccentricity', 0),
+                'orientation': getattr(active_obj, 'orientation', 0)
+            }
+            if fit_result:
+                mat_data['fit_length_nm'] = fit_result['Length_nm']
+                mat_data['fit_width_nm'] = fit_result['Width_nm']
+
+            obj_data = {prop: getattr(active_obj, prop) for prop in ['area', 'bbox', 'centroid', 'eccentricity', 'major_axis_length', 'minor_axis_length', 'orientation', 'solidity', 'perimeter'] if hasattr(active_obj, prop)}
+            obj_data['label'] = obj.label
+            extracted_mean_intensities = {}
+            extracted_total_intensities = {}
+
+            # 3. Record all channel intensities and decay fits using single_mask_l / single_mask_r
+            for chan_name, chan_data in [("L", L_chan), ("R", R_chan)]:
+                if chan_data is not None:
+                    curr_cell_mask = single_mask_l if chan_name == "L" else single_mask_r
+                    mask_bool = (curr_cell_mask > 0)
+                    chan_stack = chan_data[np.newaxis, ...] if chan_data.ndim == 2 else chan_data
+                    num_frames_chan = chan_stack.shape[0]
+
+                    if np.any(mask_bool):
+                        masked_stack = chan_stack[:, mask_bool]
+                        mean_intensities = np.mean(masked_stack, axis=1).astype(float).tolist()
+                        total_intensities = np.sum(masked_stack, axis=1).astype(float).tolist()
+                    else:
+                        mean_intensities = [0.0] * num_frames_chan
+                        total_intensities = [0.0] * num_frames_chan
+
+                    extracted_mean_intensities[chan_name] = mean_intensities
+                    extracted_total_intensities[chan_name] = total_intensities
+
+                    chan_avg = np.mean(chan_stack[:int(getattr(self.args, 'frame_avg', 5))], axis=0)
+                    mask_pixels = chan_avg[mask_bool]
+                    obj_data[f'mask_area_px_{chan_name}'] = int(np.sum(mask_bool))
+                    obj_data[f'mean_intensity_{chan_name}'] = float(np.mean(mask_pixels)) if len(mask_pixels) > 0 else 0.0
+                    obj_data[f'total_intensity_{chan_name}'] = float(np.sum(mask_pixels)) if len(mask_pixels) > 0 else 0.0
+                    obj_data[f'frame0_mean_intensity_{chan_name}'] = mean_intensities[0] if mean_intensities else 0.0
+                    obj_data[f'frame0_total_intensity_{chan_name}'] = total_intensities[0] if total_intensities else 0.0
+                    obj_data[f'global_median_bg_{chan_name}'] = global_median_bgs.get(chan_name, 0.0)
+
+                    masked_roi_img = chan_avg.astype(np.uint16).copy()
+                    bg_mask = ~mask_bool
+                    if np.any(bg_mask):
+                        masked_roi_img[bg_mask] = np.mean(masked_roi_img[bg_mask])
+                    tifffile.imwrite(f"{cell_dir}/cellmasked_{chan_name}.tif", masked_roi_img, imagej=True)
+                    io.imsave(f"{cell_dir}/cellmasked_{chan_name}.png", cv2.normalize(masked_roi_img, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8), check_contrast=False)
+
+                    frames_x = np.arange(len(mean_intensities))
+
+                    pd.DataFrame({
+                        'Frame': frames_x,
+                        'Intensity': mean_intensities,
+                        'Mean_Intensity': mean_intensities,
+                        'Total_Intensity': total_intensities
+                    }).to_csv(f"{cell_dir}/raw_intensity_{chan_name}.csv", index=False)
+
+                    pd.DataFrame({
+                        'Frame': frames_x,
+                        'Total_Intensity': total_intensities
+                    }).to_csv(f"{cell_dir}/total_intensity_{chan_name}.csv", index=False)
+
+                    fit_quality_mean = IntensityAnalyzer.plot_intensity(
+                        [frames_x, mean_intensities], chan_name, obj_num, len(mean_intensities), cell_dir, metric_type="mean"
+                    )
+                    IntensityAnalyzer.save_fit_params_csv(
+                        fit_quality_mean, f"{cell_dir}/intensity_fit_params_{chan_name}.csv"
+                    )
+
+                    fit_quality_total = IntensityAnalyzer.plot_intensity(
+                        [frames_x, total_intensities], chan_name, obj_num, len(total_intensities), cell_dir, metric_type="total"
+                    )
+                    IntensityAnalyzer.save_fit_params_csv(
+                        fit_quality_total, f"{cell_dir}/total_intensity_fit_params_{chan_name}.csv"
+                    )
 
             fits_stack_list.append(single_fit_mask)
             all_objects_data.append(obj_data)
 
-            if 'L' in extracted_intensities: mat_data['intensity_L'] = extracted_intensities['L']
-            if 'R' in extracted_intensities: mat_data['intensity_R'] = extracted_intensities['R']
+            if 'L' in extracted_mean_intensities:
+                mat_data['intensity_L'] = extracted_mean_intensities['L']
+                mat_data['mean_intensity_L'] = extracted_mean_intensities['L']
+                mat_data['total_intensity_L'] = extracted_total_intensities['L']
+            if 'R' in extracted_mean_intensities:
+                mat_data['intensity_R'] = extracted_mean_intensities['R']
+                mat_data['mean_intensity_R'] = extracted_mean_intensities['R']
+                mat_data['total_intensity_R'] = extracted_total_intensities['R']
             sio.savemat(f"{cell_dir}/cell_{obj_num}_data.mat", mat_data)
 
         if all_fit_results:
@@ -2513,7 +2753,7 @@ if __name__ == "__main__":
     parser.add_argument("--frame_avg", type=int, default=5, help="Number of frames to average")
     parser.add_argument("--num_frames", type=int, default=0, help="Number of frames to process (0 = all)")
     parser.add_argument("--ALEX", type=str, default="False", help="Enable ALEX alternating excitation (True/False)")
-    parser.add_argument("--pixel_size", type=float, default=0.120, help="Pixel size in micrometers")
+    parser.add_argument("--pixel_size", type=float, default=0.051, help="Pixel size in micrometers")
     
     # Segmentation & Masking
     parser.add_argument("--mask_type", type=str, default="AI", choices=["AI", "BF", "FL_AI", "THRESHOLD", "WHOLE", "MANUAL", "file"], help="Mask generation mode")
@@ -2537,6 +2777,8 @@ if __name__ == "__main__":
     parser.add_argument("--cell_fitting", type=str, default="False", help="Fit capsule shapes to cell masks (True/False)")
     parser.add_argument("--overwrite", type=str, default="True", help="Overwrite output directory if it exists (True/False)")
     parser.add_argument("--dilations", type=int, default=1, help="Mask dilation iterations")
+    parser.add_argument("--delta_length", type=float, default=0.0, help="Net capsule length adjustment in px when cell_fitting is True")
+    parser.add_argument("--delta_width", type=float, default=0.0, help="Capsule width adjustment in px when cell_fitting is True")
     parser.add_argument("--cell_fit_err", type=float, default=0.0, help="Maximum cell fit error in nm")
 
     parsed_args = parser.parse_args()
