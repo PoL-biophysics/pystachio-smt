@@ -414,6 +414,21 @@ def move_bead_outputs_to_config_dir(
                         print(f"Warning: Could not copy {file_path.name}: {e}", flush=True)
 
 
+def get_bf_index(i: int, video_prefix: str, bf_prefix: str | None) -> int:
+    """
+    Determine brightfield index based on filename prefixes.
+
+    Same or unspecified BF prefix: use i-1.
+    Different BF prefix: use i.
+    """
+    video = str(video_prefix or "").strip().replace("\\", "/")
+    bf = str(bf_prefix or "").strip().replace("\\", "/")
+
+    if not bf or bf == video:
+        return i - 1
+
+    return i
+
 def find_pair_files(
     root_dir: Path,
     i: int,
@@ -423,7 +438,7 @@ def find_pair_files(
     verbose: bool = True
 ) -> tuple[Path | None, Path | None]:
     """Locates FL (index i) and BF (index i-1 or static bf_path) files across flat and nested directories with strict index boundaries."""
-    bf_num = i - 1
+    bf_num = get_bf_index(i, video_prefix, bf_prefix)
     effective_bf_prefix = bf_prefix if (bf_prefix and bf_prefix.strip()) else video_prefix
 
     def glob_to_regex(fragment: str) -> str:
@@ -557,7 +572,7 @@ def discover_and_print_pairs(
 
     complete_count = 0
     for pair_idx, (i, fl_file, bf_file) in enumerate(resolved_pairs, 1):
-        bf_num = i - 1
+        bf_num = get_bf_index(i, video_prefix, bf_prefix)
         is_complete = bool(fl_file and bf_file)
         if is_complete:
             complete_count += 1
@@ -690,9 +705,17 @@ def step_1_preprocessing(
             else:
                 base_overrides[key] = val
 
-    raw_thresh = config_params.get("threshold_param", config_params.get("model_params", "0.5"))
-    resolved_threshold = resolve_threshold_param(raw_thresh, config_dir, default="0.5")
-    base_overrides["threshold_param"] = resolved_threshold
+    raw_model_params = config_params.get("model_params", "").strip().strip("'\"")
+
+    if raw_model_params:
+        model_params_path = Path(raw_model_params)
+        if not model_params_path.is_absolute():
+            model_params_path = normalize_path(config_dir / model_params_path)
+    
+        base_overrides["model_params"] = str(model_params_path)
+        print(f"[Pipeline Setup] UNet parameter file: {model_params_path}", flush=True)
+    
+    base_overrides["threshold_param"] = config_params.get("threshold_param", "0.5")
 
     if precomputed_pairs is not None:
         pairs_to_run = precomputed_pairs
@@ -705,7 +728,7 @@ def step_1_preprocessing(
     total_pairs = len(pairs_to_run)
 
     for pair_idx, (i, fl_file, bf_file) in enumerate(pairs_to_run, 1):
-        bf_num = i - 1
+        bf_num = get_bf_index(i, video_prefix, bf_prefix)
 
         if not fl_file or not bf_file:
             print(f"Skipping Pair {pair_idx}/{total_pairs} (Index {i}): No matching FL/BF pair found.", flush=True)
@@ -757,7 +780,8 @@ def step_1_preprocessing(
             "--mask_type", str(merged.get("mask_type", "AI")),
             "--model_type", str(merged.get("model_type", "unet")),
             "--model", str(merged.get("model", "")),
-            "--threshold_param", str(merged.get("threshold_param", resolved_threshold)),
+            "--model_params", str(merged.get("model_params", "")),
+            "--threshold_param", str(merged.get("threshold_param", "0.5")),
             "--dilations", str(merged.get("dilations", "1")),
             "--area_filter", str(merged.get("area_filter", "100")),
             "--eccentricity_filter", str(merged.get("eccentricity_filter", "0.0")),
@@ -1148,8 +1172,14 @@ def main():
     if not video_prefix:
         sys.exit("ERROR: 'video_prefix' / 'video_path' is missing or empty in config and command-line options.")
 
-    bf_prefix = args.bf_prefix.strip() if args.bf_prefix else config_params.get("bf_prefix", "").strip()
-
+    bf_prefix = (
+        args.bf_prefix.strip()
+        if args.bf_prefix
+        else config_params.get(
+            "bf_prefix",
+            config_params.get("bf_path", "")
+        ).strip())
+    
     root_dir = Path(".")
 
     # Auto-detect maximum pair index across dataset using safe_glob

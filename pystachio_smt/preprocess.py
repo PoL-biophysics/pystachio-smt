@@ -7,6 +7,8 @@ import tensorflow as tf
 import glob
 import shutil
 import argparse
+import re
+import math
 import numpy as np
 import cv2
 import matplotlib.pyplot as plt
@@ -39,6 +41,114 @@ from urllib.parse import urlparse
 
 # Strict 4-connectivity structuring element for scipy.ndimage operations
 CONNECTIVITY_4_STRUCT = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int)
+
+def load_unet_params_file(filepath):
+    """
+    Read UNet segmentation parameters from a .dat file.
+
+    Recognised parameters:
+        threshold / threshold_param / model_params / param / thresh
+        dilations
+        delta_length / delta_length_px
+        delta_width / delta_width_px
+
+    Supports =, : and tab separators, comments and standalone thresholds.
+    """
+    if not filepath:
+        return {}
+
+    filepath = os.path.abspath(os.path.expanduser(str(filepath)))
+
+    if not os.path.isfile(filepath):
+        raise FileNotFoundError(
+            f"UNet parameter file not found: {filepath}"
+        )
+
+    parameters = {}
+    key_mapping = {
+        "threshold": "threshold_param",
+        "threshold_param": "threshold_param",
+        "model_params": "threshold_param",
+        "param": "threshold_param",
+        "thresh": "threshold_param",
+        "dilations": "dilations",
+        "delta_length": "delta_length",
+        "delta_length_px": "delta_length",
+        "delta_width": "delta_width",
+        "delta_width_px": "delta_width",
+    }
+
+    number_pattern = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
+
+    with open(filepath, "r", encoding="utf-8-sig", errors="ignore") as f:
+        for line_number, line in enumerate(f, start=1):
+            line = line.split("#", 1)[0].split("//", 1)[0].strip()
+
+            if not line:
+                continue
+
+            parts = re.split(r"[:=\t]+", line, maxsplit=1)
+
+            if len(parts) == 2:
+                key = parts[0].strip().lower().replace(" ", "_")
+
+                if key not in key_mapping:
+                    continue
+
+                match = re.search(number_pattern, parts[1])
+
+                if not match:
+                    raise ValueError(
+                        f"Invalid value for '{key}' on line {line_number} "
+                        f"of {filepath}"
+                    )
+
+                value = float(match.group())
+
+                if not math.isfinite(value):
+                    raise ValueError(
+                        f"Non-finite value for '{key}' in {filepath}"
+                    )
+
+                canonical_key = key_mapping[key]
+
+                if canonical_key == "dilations":
+                    if not value.is_integer():
+                        raise ValueError(
+                            f"Dilations must be an integer in {filepath}"
+                        )
+                    value = int(value)
+
+                parameters[canonical_key] = value
+
+            else:
+                match = re.fullmatch(number_pattern, line)
+
+                if match:
+                    value = float(match.group())
+
+                    if 0.0 <= value <= 1.0:
+                        parameters["threshold_param"] = value
+
+    if not parameters:
+        raise ValueError(
+            f"No recognised UNet parameters found in: {filepath}"
+        )
+
+    if "threshold_param" in parameters:
+        threshold = parameters["threshold_param"]
+
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError(
+                f"UNet threshold must be between 0 and 1: {threshold}"
+            )
+
+    print(f"[UNET PARAMS] Loaded: {filepath}", flush=True)
+
+    for key, value in parameters.items():
+        print(f"[UNET PARAMS] {key} = {value}", flush=True)
+
+    return parameters
 
 class FileHandler:
     """Utility class for managing files and directory structures."""
@@ -2308,25 +2418,15 @@ class AnalysisPipeline:
             elif self.model_type in ["unet", "keras"] and self.model is not None:
                 from segmentation_models import RunUNet
                 kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-                num_dil = getattr(self.args, 'dilations', 1)
-                dat_candidates = (
-                    glob.glob(os.path.join(self.save_dir, "*params.dat")) +
-                    glob.glob(os.path.join(os.path.dirname(self.video_path or ''), "*params.dat")) +
-                    glob.glob("*params.dat")
+            
+                num_dil = int(getattr(self.args, 'dilations', 1))
+                thresh_param = float(getattr(self.args, 'threshold_param', 0.5))
+            
+                print(
+                    f"[UNET] Running segmentation with "
+                    f"threshold={thresh_param}, dilations={num_dil}",
+                    flush=True
                 )
-                if dat_candidates and os.path.exists(dat_candidates[0]):
-                    try:
-                        with open(dat_candidates[0], 'r', encoding='utf-8', errors='ignore') as f:
-                            for line in f:
-                                if 'dilations' in line.lower():
-                                    parts = line.replace(':', ' ').replace('=', ' ').split()
-                                    for idx, part in enumerate(parts):
-                                        if part.lower() == 'dilations' and idx + 1 < len(parts):
-                                            num_dil = int(parts[idx + 1])
-                                            break
-                    except Exception: pass
-
-                thresh_param = getattr(self.args, 'threshold_param', getattr(self.args, 'model_params', 0.5))
                 raw_mask = RunUNet.main(img_obj=img_for_masking, model_or_path=self.model, save_dir=self.save_dir, threshold_param=thresh_param, inv_bf=self.inv_bf, debug=False)
                 io.imsave(f'{self.save_dir}/visual_mask_unet.tif', raw_mask, check_contrast=False)
                 prediction = np.zeros(img_for_masking.shape, dtype=np.uint8)
@@ -2734,6 +2834,22 @@ def run_preprocessing(params):
     session_name = getattr(params, 'name', getattr(params, 'save_dir', 'session'))
     print(f"PREPROCESSING SESSION: {session_name}", flush=True)
     print("="*50 + "\n", flush=True)
+
+    model_params_path = getattr(params, 'model_params', None)
+
+    if isinstance(model_params_path, (str, os.PathLike)) and str(model_params_path).strip():
+        model_params_path = os.fspath(model_params_path)
+
+        if not os.path.isabs(model_params_path):
+            config_dir = getattr(params, 'config_dir', '')
+            if config_dir:
+                model_params_path = os.path.join(config_dir, model_params_path)
+
+        loaded_params = load_unet_params_file(model_params_path)
+
+        for key, value in loaded_params.items():
+            setattr(params, key, value)
+
     pipeline = AnalysisPipeline(params)
     pipeline.run()
 
@@ -2759,7 +2875,8 @@ if __name__ == "__main__":
     parser.add_argument("--mask_type", type=str, default="AI", choices=["AI", "BF", "FL_AI", "THRESHOLD", "WHOLE", "MANUAL", "file"], help="Mask generation mode")
     parser.add_argument("--model_type", type=str, default="unet", choices=["unet", "keras", "pytorch", "cellpose", "omnitorch"], help="Segmentation model architecture")
     parser.add_argument("--model", type=str, default="", help="Path or URL to model file")
-    parser.add_argument("--threshold_param", "--model_params", dest="threshold_param", type=float, default=0.5, help="Segmentation probability threshold")
+    parser.add_argument("--threshold_param",type=float,default=0.5,help="Segmentation probability threshold")
+    parser.add_argument("--model_params",type=str,default="",help="Path to UNet segmentation parameter .dat file")
     parser.add_argument("--area_filter", type=int, default=100, help="Minimum cell area filter in pixels")
     parser.add_argument("--eccentricity_filter", type=float, default=0.0, help="Minimum cell eccentricity filter (0.0 to 1.0)")
     parser.add_argument("--inv_bf", type=str, default="False", help="Invert background intensity (True/False)")
