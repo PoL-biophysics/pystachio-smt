@@ -771,11 +771,20 @@ class BeadRegistrar:
 
             width = beads.shape[1]
             L, R = beads[:, :width//2], beads[:, width//2:]
-
             i1, i2 = (L.copy(), R.copy()) if channel.upper() == "L" else (R.copy(), L.copy())
-            L_norm, R_norm = self.normalize_channels(L, R)
-
-            tmat = sr.register(L_norm, R_norm) if channel.upper() == "L" else sr.register(R_norm, L_norm)
+            
+            # Exclude 25 pixels from both horizontal edges during registration
+            edge_crop = 25
+            L_reg = L[:, edge_crop:-edge_crop]
+            R_reg = R[:, edge_crop:-edge_crop]
+            
+            L_norm, R_norm = self.normalize_channels(L_reg, R_reg)
+            tmat_crop = sr.register(L_norm, R_norm) if channel.upper() == "L" else sr.register(R_norm, L_norm)
+            
+            # Convert the cropped-image transformation back to full-image coordinates
+            offset = np.eye(3)
+            offset[0, 2] = edge_crop
+            tmat = offset @ tmat_crop @ np.linalg.inv(offset)
 
             i1_norm, i2_norm = self.normalize_channels(i1, i2)
             out = sr.transform(i2_norm, tmat)
@@ -1000,7 +1009,9 @@ class BeadRegistrar:
             else: raise FileNotFoundError(f"Could not locate bead file at: '{image_path}'")
 
         img = io.imread(target_path)
-        if img.ndim == 3: img = np.mean(img, axis=0) 
+        if img.ndim == 3:
+            n_frames = min(10, img.shape[0])
+            img = np.mean(img[:n_frames], axis=0)
 
         if int(num_pairs) <= 0:
             return self._interactive_drag_registration(img, save_dir, channel=channel)

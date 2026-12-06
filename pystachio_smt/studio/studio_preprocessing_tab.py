@@ -1315,6 +1315,7 @@ class PreprocessingTab(QWidget):
         if self.root_dir and os.path.exists(self.root_dir):
             PreprocessingTab._selected_config_by_root[os.path.realpath(self.root_dir)] = filepath
         self.txt_config_file.setText(filepath)
+        self.txt_seg_param_file.clear()
         if not self.txt_pipeline_master_config.text().strip():
             self.txt_pipeline_master_config.setText(filepath)
         
@@ -1418,8 +1419,16 @@ class PreprocessingTab(QWidget):
                     self.txt_seg_param_file.setText(res_p)
                     self.load_seg_param_file(res_p)
                 elif key in ['model_params', 'threshold_param', 'threshold']:
-                    m = re.search(r"[-+]?\d*\.\d+|\d+", val)
-                    if m: self.spin_model_param.setValue(float(m.group()))
+                    if key == 'model_params' and val.strip("'\"").lower().endswith('.dat'):
+                        res_p = resolve_path(val)
+                        self.txt_seg_param_file.setText(res_p)
+                        if os.path.isfile(res_p):
+                            self.load_seg_param_file(res_p)
+                        else:
+                            self.log(f"WARNING: UNet parameter file not found: '{res_p}'")
+                    else:
+                        m = re.search(r"[-+]?\d*\.\d+|\d+", val)
+                        if m: self.spin_model_param.setValue(float(m.group()))
                 elif key == 'dilations':
                     m = re.search(r"[-+]?\d+", val)
                     if m: self.spin_dilations.setValue(int(m.group()))
@@ -1455,6 +1464,9 @@ class PreprocessingTab(QWidget):
         except Exception as e:
             self.log(f"Error parsing config file '{filepath}': {e}")
 
+        param_path = self.txt_seg_param_file.text().strip()
+        if param_path and os.path.isfile(param_path):
+            self.load_seg_param_file(param_path)
         self.load_and_render_results(self.txt_save_dir.text())
 
     def collect_config_dict(self):
@@ -1484,7 +1496,7 @@ class PreprocessingTab(QWidget):
             'manual_pairs': str(self.spin_num_pairs.value()),
             'model_type': self.combo_model_type.currentText(),
             'model': self.txt_model_path.text().strip(),
-            'model_params': str(self.spin_model_param.value()),
+            'model_params': self.txt_seg_param_file.text().strip() or str(self.spin_model_param.value()),
             'dilations': str(self.spin_dilations.value()),
             'delta_length': str(self.spin_delta_length.value()),
             'delta_width': str(self.spin_delta_width.value()),
@@ -2010,7 +2022,9 @@ class PreprocessingTab(QWidget):
             mask_type=self.combo_mask_type.currentText(),
             model_type=self.combo_model_type.currentText(),
             model=self.txt_model_path.text().strip(),
+            param_file=self.txt_seg_param_file.text().strip(),
             model_params=self.spin_model_param.value(),
+            threshold_param=self.spin_model_param.value(),
             dilations=self.spin_dilations.value(),
             delta_length=self.spin_delta_length.value() if self.chk_cell_fitting.isChecked() else 0.0,
             delta_width=self.spin_delta_width.value() if self.chk_cell_fitting.isChecked() else 0.0,
