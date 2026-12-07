@@ -1655,14 +1655,50 @@ class AnalysisPipeline:
             if bf_img is not None: image_dict["Brightfield (BF)"] = bf_img
         
         num_channels = int(getattr(self.args, 'num_channels', 1))
-        
+
         if num_channels == 2:
             l_avg_img = _load_bg_image("L_avg")
             r_avg_img = _load_bg_image("R_avg")
+        
+            if l_avg_img is not None and r_avg_img is not None:
+                tmats = self.get_transformation_matrix()
+        
+                if tmats is None:
+                    raise RuntimeError(
+                        "Cannot display both fluorescence channels in the mask editor: "
+                        "no valid registration matrix was found."
+                    )
+        
+                tform = ski_transform.AffineTransform(matrix=tmats)
+        
+                if self.channel == "L":
+                    r_avg_img = ski_transform.warp(
+                        r_avg_img,
+                        tform,
+                        output_shape=l_avg_img.shape,
+                        order=1,
+                        mode="constant",
+                        cval=float(np.mean(r_avg_img)),
+                        preserve_range=True
+                    )
+        
+                elif self.channel == "R":
+                    l_avg_img = ski_transform.warp(
+                        l_avg_img,
+                        tform,
+                        output_shape=r_avg_img.shape,
+                        order=1,
+                        mode="constant",
+                        cval=float(np.mean(l_avg_img)),
+                        preserve_range=True
+                    )
+        
             if l_avg_img is not None:
                 image_dict["Fluorescence (L_avg)"] = l_avg_img
+        
             if r_avg_img is not None:
                 image_dict["Fluorescence (R_avg)"] = r_avg_img
+        
         else:
             target_avg = "R_avg" if self.channel == "R" else "L_avg"
             target_img = _load_bg_image(target_avg)
