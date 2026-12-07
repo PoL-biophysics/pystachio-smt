@@ -77,6 +77,7 @@ class CellAnalyserTab(QWidget):
         ("Heatmap: Frame-Avg Intensity", "intensity"),
         ("Heatmap: Diffusion Coeff (D)", "diffusion"),
         ("Heatmap: Jump Distance (r)", "jump"),
+        ("Heatmap: Filtered Spot Density", "density"),
         ("Line Profiles (Longitudinal / Transverse)", "profiles"),
         ("Heatmap: Condensate-Aligned Intensity", "aligned"),
         ("Condensate Mask Viewer", "mask_viewer"),
@@ -114,6 +115,7 @@ class CellAnalyserTab(QWidget):
             'intensity': False,
             'diffusion': False,
             'jump': False,
+            'density': False,
             'profiles': False,
             'aligned': False,
             'morphology': False,
@@ -225,6 +227,13 @@ class CellAnalyserTab(QWidget):
             "Regenerate only the Jump Distance (r) heatmap(s) using current filters"
         )
 
+        self.chk_plot_heatmap_density = QCheckBox("Heatmap: Filtered Spot Density")
+        self.chk_plot_heatmap_density.setChecked(False)
+        row_density, self.btn_regen_density = self._make_plot_check_row(
+            self.chk_plot_heatmap_density,
+            'density',
+            "Regenerate only the filtered tracked-spot density heatmap(s)"
+        )
         self.chk_plot_line_profiles = QCheckBox("Line Profiles (L / R)")
         self.chk_plot_line_profiles.setChecked(False)
         row_prof, self.btn_regen_profiles = self._make_plot_check_row(
@@ -251,6 +260,7 @@ class CellAnalyserTab(QWidget):
             'intensity': self.btn_regen_intensity,
             'diffusion': self.btn_regen_diff,
             'jump': self.btn_regen_jump,
+            'density': self.btn_regen_density,
             'profiles': self.btn_regen_profiles,
             'aligned': self.btn_regen_aligned,
             'morphology': self.btn_regen_morphology,
@@ -259,6 +269,7 @@ class CellAnalyserTab(QWidget):
         opt_layout.addRow(row_int)
         opt_layout.addRow(row_diff)
         opt_layout.addRow(row_jump)
+        opt_layout.addRow(row_density)
         opt_layout.addRow(row_prof)
         opt_layout.addRow(row_aligned)
         opt_layout.addRow(row_morph)
@@ -300,14 +311,14 @@ class CellAnalyserTab(QWidget):
             "or raw segmentation masks (all_cells_mask.tif / single_cell_mask*.tif)"
         )
         self.combo_mask_source.currentIndexChanged.connect(
-            lambda _i: self._mark_plots_stale(['records', 'intensity', 'profiles', 'aligned', 'morphology'])
+            lambda _i: self._mark_plots_stale(['records', 'intensity', 'density', 'profiles', 'aligned', 'morphology'])
         )
         opt_layout.addRow("Cell Mask Source:", self.combo_mask_source)
 
         self.chk_use_tmat_for_r = QCheckBox("Align Right Channel via transformation_matrix.npy")
         self.chk_use_tmat_for_r.setChecked(True)
         self.chk_use_tmat_for_r.stateChanged.connect(
-            lambda _s: self._mark_plots_stale(['intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned'])
+            lambda _s: self._mark_plots_stale(['intensity', 'diffusion', 'jump', 'density', 'aligned', 'profiles', 'aligned'])
         )
         opt_layout.addRow(self.chk_use_tmat_for_r)
 
@@ -322,9 +333,15 @@ class CellAnalyserTab(QWidget):
             "Spatial grid step relative to configured pixel size (1.0 × px = exact camera pixel size)"
         )
         self.spin_bin_px_scale.valueChanged.connect(
-            lambda _v: self._mark_plots_stale(['intensity', 'diffusion', 'jump', 'aligned'])
+            lambda _v: self._mark_plots_stale(['intensity', 'diffusion', 'jump', 'density', 'aligned'])
         )
         opt_layout.addRow("Heatmap Bin Step:", self.spin_bin_px_scale)
+        self.spin_jump_heatmap_lag = NoScrollSpinBox()
+        self.spin_jump_heatmap_lag.setRange(1, 100)
+        self.spin_jump_heatmap_lag.setValue(self.parent.spin_jump_lag.value() if self.parent is not None and hasattr(self.parent, 'spin_jump_lag') else 1)
+        self.spin_jump_heatmap_lag.setSuffix(" frames")
+        self.spin_jump_heatmap_lag.valueChanged.connect(lambda _v: self._mark_plots_stale(['jump', 'aligned']))
+        opt_layout.addRow("Jump Heatmap Time Lag:", self.spin_jump_heatmap_lag)
 
         self.combo_cmap = NoScrollComboBox()
         self.combo_cmap.addItems(["turbo", "jet", "viridis", "inferno", "magma", "hot"])
@@ -366,7 +383,7 @@ class CellAnalyserTab(QWidget):
         self.spin_d_band_min.setSpecialValueText("Off")
         self.spin_d_band_min.setSuffix(" μm²/s")
         self.spin_d_band_min.valueChanged.connect(
-            lambda _v: self._mark_plots_stale(['diffusion', 'jump', 'aligned'])
+            lambda _v: self._mark_plots_stale(['diffusion', 'jump', 'density', 'aligned'])
         )
 
         self.spin_d_band_max = NoScrollDoubleSpinBox()
@@ -377,7 +394,7 @@ class CellAnalyserTab(QWidget):
         self.spin_d_band_max.setSpecialValueText("Off")
         self.spin_d_band_max.setSuffix(" μm²/s")
         self.spin_d_band_max.valueChanged.connect(
-            lambda _v: self._mark_plots_stale(['diffusion', 'jump', 'aligned'])
+            lambda _v: self._mark_plots_stale(['diffusion', 'jump', 'density', 'aligned'])
         )
 
         opt_layout.addRow("Heatmap Min D:", self.spin_d_band_min)
@@ -414,6 +431,7 @@ class CellAnalyserTab(QWidget):
             "Intensity (a.u.)",
             "Diffusion Coefficient (µm²/s)",
             "Jump Distance (µm)",
+            "Filtered Spot Density (detections/bin/focus)",
         ])
         self.combo_aligned_colour_by.currentIndexChanged.connect(self._on_aligned_colour_changed)
         opt_layout.addRow("Aligned Plot Colour By:", self.combo_aligned_colour_by)
@@ -457,7 +475,7 @@ class CellAnalyserTab(QWidget):
         self.spin_min_cell_len.setSpecialValueText("Off")
         self.spin_min_cell_len.setSuffix(" μm")
         self.spin_min_cell_len.valueChanged.connect(
-            lambda _v: self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
+            lambda _v: self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'density', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
         )
 
         self.spin_max_cell_len = NoScrollDoubleSpinBox()
@@ -468,7 +486,7 @@ class CellAnalyserTab(QWidget):
         self.spin_max_cell_len.setSpecialValueText("Off")
         self.spin_max_cell_len.setSuffix(" μm")
         self.spin_max_cell_len.valueChanged.connect(
-            lambda _v: self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
+            lambda _v: self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'density', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
         )
 
         opt_layout.addRow("Min Cell Length:", self.spin_min_cell_len)
@@ -503,6 +521,7 @@ class CellAnalyserTab(QWidget):
             'intensity': self.chk_plot_heatmap_intensity,
             'diffusion': self.chk_plot_heatmap_diff,
             'jump': self.chk_plot_heatmap_jump,
+            'density': self.chk_plot_heatmap_density,
             'profiles': self.chk_plot_line_profiles,
             'aligned': self.chk_plot_aligned,
             'mask_viewer': self.chk_plot_aligned,
@@ -551,6 +570,7 @@ class CellAnalyserTab(QWidget):
             'intensity': self.chk_plot_heatmap_intensity.isChecked() or active_view == 'intensity',
             'diffusion': self.chk_plot_heatmap_diff.isChecked() or active_view == 'diffusion',
             'jump': self.chk_plot_heatmap_jump.isChecked() or active_view == 'jump',
+            'density': self.chk_plot_heatmap_density.isChecked() or active_view == 'density',
             'profiles': self.chk_plot_line_profiles.isChecked() or active_view == 'profiles',
             'aligned': self.chk_plot_aligned.isChecked() or active_view in ('aligned', 'mask_viewer'),
             'morphology': self.chk_plot_morphology.isChecked() or active_view == 'morphology',
@@ -578,6 +598,9 @@ class CellAnalyserTab(QWidget):
             missing_any = True
         if cache.get('want_diff') and not needed_channels.issubset(cache.get('diff_grids', {}).keys()):
             self._stale_flags['diffusion'] = True
+            missing_any = True
+        if cache.get('want_density') and not needed_channels.issubset(cache.get('density_grids', {}).keys()):
+            self._stale_flags['density'] = True
             missing_any = True
         if cache.get('want_jump') and not needed_channels.issubset(cache.get('jump_grids', {}).keys()):
             self._stale_flags['jump'] = True
@@ -652,7 +675,7 @@ class CellAnalyserTab(QWidget):
                 idx = parent_fs.findText(field_text)
                 if idx >= 0 and parent_fs.currentIndex() != idx:
                     parent_fs.setCurrentIndex(idx)
-                    self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
+                    self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'density', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
                     return
 
         self.on_parent_data_updated()
@@ -666,6 +689,7 @@ class CellAnalyserTab(QWidget):
             self.chk_plot_heatmap_intensity,
             self.chk_plot_heatmap_diff,
             self.chk_plot_heatmap_jump,
+            self.chk_plot_heatmap_density,
             self.chk_plot_line_profiles,
             self.chk_plot_aligned,
             self.chk_plot_morphology,
@@ -799,7 +823,7 @@ class CellAnalyserTab(QWidget):
             for _, _, r_dir in active_fields
         )
         if self._has_generated:
-            self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
+            self._mark_plots_stale(['records', 'intensity', 'diffusion', 'jump', 'density', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
 
         stale_note = " (Filters updated — click '↻ Regen*' or 'Generate Selected Plot(s)')" if self._has_generated else ""
         self.lbl_cell_count_banner.setText(
@@ -2131,11 +2155,15 @@ class CellAnalyserTab(QWidget):
         if result is None:
             return
         mode = self.combo_aligned_colour_by.currentIndex()
-        if mode == 0 or mode in result['measurements']:
+        if mode == 0:
+            return
+        if mode == 2 and result.get('jump_lag') != self.spin_jump_heatmap_lag.value():
+            result['measurements'].pop(2, None)
+        if mode in result['measurements']:
             return
         records = cache['records']
         pixel_size = cache['grid_info']['pixel_size']
-        lag_n = self.parent.spin_jump_lag.value() if hasattr(self.parent, 'spin_jump_lag') else 1
+        lag_n = self.spin_jump_heatmap_lag.value()
         summary = self.parent.get_filtered_summary_df()
         if summary is None or summary.empty or self.parent.trajectories_df.empty:
             result['measurements'][mode] = {'grids': {}, 'profiles': {}}
@@ -2169,10 +2197,11 @@ class CellAnalyserTab(QWidget):
             d_map = dict(zip(zip(filtered['field'], filtered['global_track_id']), filtered['D']))
             field_points = {}
             for field, fdf in data.groupby('field'):
-                if mode == 1:
+                if mode in (1, 3):
                     xx = fdf['x'].to_numpy(dtype=float)
                     yy = fdf['y'].to_numpy(dtype=float)
-                    values = np.array([d_map.get((field, t), np.nan) for t in fdf['global_track_id']], dtype=float)
+                    values = (np.ones(len(fdf), dtype=float) if mode == 3 else
+                              np.array([d_map.get((field, t), np.nan) for t in fdf['global_track_id']], dtype=float))
                 else:
                     xs, ys, vs = [], [], []
                     for _, track in fdf.groupby('global_track_id'):
@@ -2225,13 +2254,13 @@ class CellAnalyserTab(QWidget):
                 valid &= (aligned_x >= x_edges[0]) & (aligned_x <= x_edges[-1])
                 transverse_um = transverse_um - transverse_offset_um
                 valid &= (transverse_um >= y_edges[0]) & (transverse_um <= y_edges[-1])
-                if not np.any(valid):
+                if not np.any(valid) and mode != 3:
                     continue
                 coords = [transverse_um[valid], aligned_x[valid]]
                 sums, _, _ = np.histogram2d(*coords, bins=[y_edges, x_edges], weights=values[valid])
                 counts, _, _ = np.histogram2d(*coords, bins=[y_edges, x_edges])
                 with np.errstate(divide='ignore', invalid='ignore'):
-                    grid = np.where(counts > 0, sums / counts, np.nan)
+                    grid = sums if mode == 3 else np.where(counts > 0, sums / counts, np.nan)
                 stacks[ch].append(grid)
                 with warnings.catch_warnings():
                     warnings.simplefilter('ignore', category=RuntimeWarning)
@@ -2242,6 +2271,8 @@ class CellAnalyserTab(QWidget):
                 warnings.simplefilter('ignore', category=RuntimeWarning)
                 averages[ch] = np.nanmean(np.stack(stacks[ch]), axis=0) if stacks[ch] else None
         result['measurements'][mode] = {'grids': averages, 'profiles': curves}
+        if mode == 2:
+            result['jump_lag'] = lag_n
 
     def _render_independent_aligned_profiles(self, ax, x, curves, color):
         if not curves:
@@ -2295,7 +2326,7 @@ class CellAnalyserTab(QWidget):
                             interpolation='nearest',
                             extent=[x[0] - step / 2, x[-1] + step / 2,
                                     y[0] - dy / 2, y[-1] + dy / 2])
-        colour_label = ['Intensity (a.u.)', 'Diffusion Coefficient (µm²/s)', 'Jump Distance (µm)'][mode_index]
+        colour_label = ['Intensity (a.u.)', 'Diffusion Coefficient (µm²/s)', 'Jump Distance (µm)', 'Filtered Spot Density (detections/bin/focus)'][mode_index]
         self.canvas.fig.colorbar(im, ax=ax_heat, fraction=0.046, pad=0.03).set_label(colour_label)
         ax_heat.axvline(0, color='white', linestyle='--', linewidth=1)
         ax_heat.set_title(f'Condensate-Aligned {colour_label} [{short}] (n={len(curves)} halves)')
@@ -2331,6 +2362,33 @@ class CellAnalyserTab(QWidget):
         ax_profile.set_ylabel(label)
         ax_profile.legend(loc='upper right', fontsize=8)
 
+    def _render_aligned_radial_profile(self, ax, result, channel):
+        mode = self.combo_aligned_colour_by.currentIndex()
+        measurement = result if mode == 0 else result['measurements'].get(mode, {})
+        grid = measurement.get('grids', {}).get(channel)
+        if grid is None or not np.any(np.isfinite(grid)):
+            ax.text(0.5, 0.5, 'No aligned radial data', ha='center', va='center', transform=ax.transAxes)
+            return
+        x, y = result['x'], result['y']
+        XX, YY = np.meshgrid(x, y)
+        radius = np.hypot(XX, YY)
+        step = float(min(np.median(np.diff(x)), np.median(np.diff(y))))
+        edges = np.arange(0.0, float(np.max(radius)) + step * 1.01, step)
+        radial = np.full(len(edges) - 1, np.nan)
+        radial_sd = np.full(len(edges) - 1, np.nan)
+        for i in range(len(radial)):
+            valid = (radius >= edges[i]) & (radius < edges[i + 1]) & np.isfinite(grid)
+            if np.any(valid):
+                radial[i] = float(np.mean(grid[valid]))
+                radial_sd[i] = float(np.std(grid[valid]))
+        color = '#008080' if 'Left' in channel else '#D81B60'
+        radial_x = 0.5 * (edges[:-1] + edges[1:])
+        ax.plot(radial_x, radial, color=color, linewidth=2.3)
+        ax.fill_between(radial_x, radial - radial_sd, radial + radial_sd, color=color, alpha=0.22, label='±1 spatial SD')
+        ax.set_title(f'Condensate-Aligned Radial Distribution [{"L" if "Left" in channel else "R"}]')
+        ax.set_xlabel('Radial Distance from Condensate Centre (µm)')
+        ax.set_ylabel(['Intensity (a.u.)', 'Diffusion Coefficient (µm²/s)', 'Jump Distance (µm)', 'Detections/bin/focus'][mode])
+
     def _compute_track_heatmaps(self, records, grid_info, channel: str, want_diff: bool, want_jump: bool, progress_dlg=None):
         """Computes cell-averaged Diffusion Coefficient (D) and Jump Distance (r) heatmaps for one channel."""
         if self.parent is None or not hasattr(self.parent, 'trajectories_df') or self.parent.trajectories_df.empty:
@@ -2365,7 +2423,7 @@ class CellAnalyserTab(QWidget):
             return None, 0, None, 0
 
         pixel_size = grid_info['pixel_size']
-        lag_N = self.parent.spin_jump_lag.value() if hasattr(self.parent, 'spin_jump_lag') else 1
+        lag_N = self.spin_jump_heatmap_lag.value()
 
         field_loc_data = {}
         field_jump_data = {}
@@ -2448,6 +2506,73 @@ class CellAnalyserTab(QWidget):
                 jump_avg = np.nanmean(np.stack(jump_grids, axis=0), axis=0)
 
         return diff_avg, len(diff_grids), jump_avg, len(jump_grids)
+
+    def _compute_spot_density_heatmap(self, records, grid_info, channel: str, progress_dlg=None):
+        """Counts filtered tracked spots per normalized cell-grid bin, averaged across cells."""
+        if self.parent is None or not hasattr(self.parent, 'trajectories_df') or self.parent.trajectories_df.empty:
+            return None, 0
+        summary_df = self.parent.get_filtered_summary_df()
+        if summary_df.empty:
+            return None, 0
+        if 'channel' in summary_df.columns:
+            summary_df = summary_df[summary_df['channel'] == channel]
+        d_min_band = self.spin_d_band_min.value()
+        d_max_band = self.spin_d_band_max.value()
+        if d_min_band > 0:
+            summary_df = summary_df[summary_df['D'] >= d_min_band]
+        if d_max_band > 0:
+            summary_df = summary_df[summary_df['D'] <= d_max_band]
+        if summary_df.empty:
+            return None, 0
+        allowed_ids = set(summary_df['global_track_id'].unique())
+        traj_df = self.parent.trajectories_df[
+            self.parent.trajectories_df['global_track_id'].isin(allowed_ids)
+        ].copy()
+        if traj_df.empty:
+            return None, 0
+        use_tmat = self.chk_use_tmat_for_r.isChecked() and (channel == "Right Channel (R)")
+        field_spots = {}
+        for field_name, f_df in traj_df.groupby('field'):
+            x_arr = f_df['x'].values.astype(float)
+            y_arr = f_df['y'].values.astype(float)
+            if use_tmat:
+                tmat, _ = self.parent.find_transformation_matrix(field_name) if hasattr(self.parent, 'find_transformation_matrix') else (None, None)
+                if tmat is not None:
+                    x_arr, y_arr = self.parent.transform_track_coordinates(x_arr, y_arr, tmat)
+            field_spots[field_name] = (x_arr, y_arr)
+        per_cell_grids = []
+        for idx, rec in enumerate(records):
+            if progress_dlg is not None and idx % 20 == 0:
+                if progress_dlg.wasCanceled():
+                    break
+                progress_dlg.setLabelText(f"Mapping filtered spots [{channel}] ({idx + 1}/{len(records)} cells)...")
+                QApplication.processEvents()
+            if rec['field'] not in field_spots:
+                continue
+            fx, fy = field_spots[rec['field']]
+            half_box = 0.65 * max(rec['length_px'], rec['width_px'])
+            near = (np.abs(fx - rec['cx']) <= half_box) & (np.abs(fy - rec['cy']) <= half_box)
+            if not np.any(near):
+                per_cell_grids.append(np.zeros((grid_info['ny'], grid_info['nx']), dtype=float))
+                continue
+            theta = np.radians(rec['angle_deg'])
+            dx = fx[near] - rec['cx']
+            dy = fy[near] - rec['cy']
+            along = dx * np.cos(theta) + dy * np.sin(theta)
+            across = -dx * np.sin(theta) + dy * np.cos(theta)
+            radius = 0.5 * rec['width_px']
+            cylinder = max(0.0, 0.5 * rec['length_px'] - radius)
+            inside = (np.maximum(np.abs(along) - cylinder, 0.0)**2 + across**2) <= radius**2
+            u = along[inside] / rec['length_px']
+            v = across[inside] / rec['width_px']
+            valid = np.isfinite(u) & np.isfinite(v)
+            counts, _, _ = np.histogram2d(
+                v[valid], u[valid], bins=[grid_info['v_edges'], grid_info['u_edges']]
+            )
+            per_cell_grids.append(counts)
+        if not per_cell_grids:
+            return None, 0
+        return np.mean(np.stack(per_cell_grids, axis=0), axis=0), len(per_cell_grids)
 
     def _collect_channel_line_profiles(self, records, channels, progress_dlg=None):
         """Collects & resamples line profiles onto a common normalized axis [0, 1] for the requested channel(s)."""
@@ -2555,6 +2680,7 @@ class CellAnalyserTab(QWidget):
         want_int = self.chk_plot_heatmap_intensity.isChecked() or (active_view == 'intensity')
         want_diff = self.chk_plot_heatmap_diff.isChecked() or (active_view == 'diffusion')
         want_jump = self.chk_plot_heatmap_jump.isChecked() or (active_view == 'jump')
+        want_density = self.chk_plot_heatmap_density.isChecked() or (active_view == 'density')
         want_prof = self.chk_plot_line_profiles.isChecked() or (active_view == 'profiles')
         want_morph = self.chk_plot_morphology.isChecked() or (active_view == 'morphology')
         want_aligned = self.chk_plot_aligned.isChecked() or (active_view in ('aligned', 'mask_viewer'))
@@ -2564,6 +2690,7 @@ class CellAnalyserTab(QWidget):
             'intensity': self.chk_plot_heatmap_intensity,
             'diffusion': self.chk_plot_heatmap_diff,
             'jump': self.chk_plot_heatmap_jump,
+            'density': self.chk_plot_heatmap_density,
             'profiles': self.chk_plot_line_profiles,
             'aligned': self.chk_plot_aligned,
             'mask_viewer': self.chk_plot_aligned,
@@ -2612,6 +2739,12 @@ class CellAnalyserTab(QWidget):
                     if want_jump:
                         jump_grids[ch] = (j_g, n_j)
 
+            density_grids = {}
+            if want_density:
+                for ch in channels:
+                    if progress.wasCanceled():
+                        break
+                    density_grids[ch] = self._compute_spot_density_heatmap(records, grid_info, ch, progress_dlg=progress)
             x_prof, prof_dict = (None, {})
             if want_prof and not progress.wasCanceled():
                 x_prof, prof_dict = self._collect_channel_line_profiles(records, channels, progress_dlg=progress)
@@ -2628,6 +2761,8 @@ class CellAnalyserTab(QWidget):
                 'diff_grids': diff_grids,
                 'want_jump': want_jump,
                 'jump_grids': jump_grids,
+                'want_density': want_density,
+                'density_grids': density_grids,
                 'want_prof': want_prof,
                 'x_prof': x_prof,
                 'prof_dict': prof_dict,
@@ -2637,7 +2772,7 @@ class CellAnalyserTab(QWidget):
                 'aligned_grids': aligned_result['grids'] if aligned_result else {},
             }
             self._has_generated = True
-            self._clear_stale_flags(['records', 'intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
+            self._clear_stale_flags(['records', 'intensity', 'diffusion', 'jump', 'density', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology'])
 
             self._update_stats_label()
             self._redraw_from_cache()
@@ -2652,6 +2787,7 @@ class CellAnalyserTab(QWidget):
             'intensity': self.chk_plot_heatmap_intensity,
             'diffusion': self.chk_plot_heatmap_diff,
             'jump': self.chk_plot_heatmap_jump,
+            'density': self.chk_plot_heatmap_density,
             'profiles': self.chk_plot_line_profiles,
             'aligned': self.chk_plot_aligned,
             'morphology': self.chk_plot_morphology,
@@ -2691,7 +2827,7 @@ class CellAnalyserTab(QWidget):
                     return
 
                 if self._has_generated:
-                    other_keys = [k for k in ('intensity', 'diffusion', 'jump', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology') if k != plot_key]
+                    other_keys = [k for k in ('intensity', 'diffusion', 'jump', 'density', 'aligned', 'profiles', 'aligned', 'aligned', 'morphology') if k != plot_key]
                     for k in other_keys:
                         self._stale_flags[k] = True
                 self._stale_flags['records'] = False
@@ -2711,6 +2847,8 @@ class CellAnalyserTab(QWidget):
                     'diff_grids': {},
                     'want_jump': self.chk_plot_heatmap_jump.isChecked(),
                     'jump_grids': {},
+                    'want_density': self.chk_plot_heatmap_density.isChecked(),
+                    'density_grids': {},
                     'want_prof': self.chk_plot_line_profiles.isChecked(),
                     'x_prof': None,
                     'prof_dict': {},
@@ -2725,6 +2863,7 @@ class CellAnalyserTab(QWidget):
                 self._cached_results['want_int'] = self.chk_plot_heatmap_intensity.isChecked()
                 self._cached_results['want_diff'] = self.chk_plot_heatmap_diff.isChecked()
                 self._cached_results['want_jump'] = self.chk_plot_heatmap_jump.isChecked()
+                self._cached_results['want_density'] = self.chk_plot_heatmap_density.isChecked()
                 self._cached_results['want_prof'] = self.chk_plot_line_profiles.isChecked()
                 self._cached_results['want_morph'] = self.chk_plot_morphology.isChecked()
                 self._cached_results['want_aligned'] = self.chk_plot_aligned.isChecked()
@@ -2759,6 +2898,13 @@ class CellAnalyserTab(QWidget):
                     jump_grids[ch] = (j_g, n_j)
                 self._cached_results['jump_grids'] = jump_grids
 
+            elif plot_key == 'density' and not progress.wasCanceled():
+                density_grids = {}
+                for ch in channels:
+                    if progress.wasCanceled():
+                        break
+                    density_grids[ch] = self._compute_spot_density_heatmap(records, grid_info, ch, progress_dlg=progress)
+                self._cached_results['density_grids'] = density_grids
             elif plot_key == 'profiles' and not progress.wasCanceled():
                 x_prof, prof_dict = self._collect_channel_line_profiles(records, channels, progress_dlg=progress)
                 self._cached_results['x_prof'] = x_prof
@@ -2797,11 +2943,12 @@ class CellAnalyserTab(QWidget):
         except Exception:
             pass
 
-        if view_mode in ("intensity", "diffusion", "jump"):
+        if view_mode in ("intensity", "diffusion", "jump", "density"):
             grid_key_map = {
                 "intensity": ("want_int", "int_grids"),
                 "diffusion": ("want_diff", "diff_grids"),
                 "jump": ("want_jump", "jump_grids"),
+                "density": ("want_density", "density_grids"),
             }
             want_flag, grid_dict_key = grid_key_map[view_mode]
             if not cache.get(want_flag):
@@ -2905,16 +3052,17 @@ class CellAnalyserTab(QWidget):
                 return
             n_cols = len(channels)
             total_width_in = max(6.8, n_cols * 5.2)
-            total_height_in = 9.0
+            total_height_in = 13.0
             dpi = fig.dpi or 100
             self.canvas.setMinimumSize(int(total_width_in * dpi), int(total_height_in * dpi))
             fig.set_size_inches(total_width_in, total_height_in, forward=True)
-            gs = fig.add_gridspec(2, n_cols)
+            gs = fig.add_gridspec(3, n_cols)
             for c_idx, ch_name in enumerate(channels):
                 self._render_aligned_channel(
                     fig.add_subplot(gs[0, c_idx]), fig.add_subplot(gs[1, c_idx]),
                     result, ch_name,
                 )
+                self._render_aligned_radial_profile(fig.add_subplot(gs[2, c_idx]), result, ch_name)
         elif view_mode == "morphology":
             if not cache.get('want_morph'):
                 self._draw_placeholder(
@@ -2972,6 +3120,7 @@ class CellAnalyserTab(QWidget):
             'intensity': f"Frame-Avg Intensity [{channel}]",
             'diffusion': f"Diffusion Coeff D [{channel}]",
             'jump': f"Jump Distance r [{channel}]",
+            'density': f"Filtered Spot Density [{channel}]",
         }
         title_str = f"Half {base_titles[hm_kind]}" if half_mode else base_titles[hm_kind]
 
@@ -2979,6 +3128,7 @@ class CellAnalyserTab(QWidget):
             'intensity': "Norm. Intensity" if self.chk_norm_cell_intensity.isChecked() else "Intensity (a.u.)",
             'diffusion': r"$D\ [\mu\mathrm{m}^2/\mathrm{s}]$",
             'jump': r"Jump $r\ [\mu\mathrm{m}]$",
+            'density': "Detections / bin / cell",
         }
 
         if grid is None or not np.any(np.isfinite(grid)):
