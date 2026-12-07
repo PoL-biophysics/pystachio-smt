@@ -79,6 +79,7 @@ class CellAnalyserTab(QWidget):
         ("Heatmap: Jump Distance (r)", "jump"),
         ("Line Profiles (Longitudinal / Transverse)", "profiles"),
         ("Heatmap: Condensate-Aligned Intensity", "aligned"),
+        ("Condensate Mask Viewer", "mask_viewer"),
         ("Cell Features (Length, Width, Angle, Area & Fit Error)", "morphology"),
     ]
 
@@ -428,6 +429,8 @@ class CellAnalyserTab(QWidget):
         self.spin_align_snr.setSingleStep(0.5)
         self.spin_align_snr.setValue(3.0)
         opt_layout.addRow("Alignment Min Peak SNR:", self.spin_align_snr)
+        self.spin_align_snr.setToolTip("SNR is unavailable in saved foci centres and is not applied to mask-based alignment.")
+        self.spin_align_snr.setEnabled(False)
         self.spin_align_sigma_min = NoScrollDoubleSpinBox()
         self.spin_align_sigma_min.setRange(0.001, 2.0)
         self.spin_align_sigma_min.setDecimals(3)
@@ -502,6 +505,7 @@ class CellAnalyserTab(QWidget):
             'jump': self.chk_plot_heatmap_jump,
             'profiles': self.chk_plot_line_profiles,
             'aligned': self.chk_plot_aligned,
+            'mask_viewer': self.chk_plot_aligned,
             'morphology': self.chk_plot_morphology,
         }
         if view_key in chk_map and not chk_map[view_key].isChecked():
@@ -548,7 +552,7 @@ class CellAnalyserTab(QWidget):
             'diffusion': self.chk_plot_heatmap_diff.isChecked() or active_view == 'diffusion',
             'jump': self.chk_plot_heatmap_jump.isChecked() or active_view == 'jump',
             'profiles': self.chk_plot_line_profiles.isChecked() or active_view == 'profiles',
-            'aligned': self.chk_plot_aligned.isChecked() or active_view == 'aligned',
+            'aligned': self.chk_plot_aligned.isChecked() or active_view in ('aligned', 'mask_viewer'),
             'morphology': self.chk_plot_morphology.isChecked() or active_view == 'morphology',
         }
         for key, btn in self._regen_buttons.items():
@@ -1852,11 +1856,11 @@ class CellAnalyserTab(QWidget):
             return None
         return float(popt[1])
 
-    def _sample_aligned_cell_half(self, image, rec, pole, x_um, y_um, pixel_size, channel):
+    def _sample_aligned_cell_half(self, image, rec, pole, x_um, y_um, pixel_size, channel, transverse_offset_um=0.0):
         """Sample one pole-to-midcell half in physical coordinates, in canonical L space."""
         theta = np.radians(rec['angle_deg'])
         along = pole * (0.5 * rec['length_um'] - x_um[None, :]) / pixel_size
-        transverse = y_um[:, None] / pixel_size
+        transverse = (y_um[:, None] + transverse_offset_um) / pixel_size
         xx = rec['cx'] + along * np.cos(theta) - transverse * np.sin(theta)
         yy = rec['cy'] + along * np.sin(theta) + transverse * np.cos(theta)
         r = 0.5 * rec['width_um']
@@ -1864,7 +1868,7 @@ class CellAnalyserTab(QWidget):
         u_um = along * pixel_size
         inside = (np.maximum(np.abs(u_um) - cylinder, 0.0) ** 2
                   + (transverse * pixel_size) ** 2) <= r ** 2
-        if channel == "Right Channel (R)" and self.chk_use_tmat_for_r.isChecked():
+        if channel == "Right Channel (R)" and self.chk_use_tmat_for_r.isChecked() and rec.get('l_avg_path'):
             tmat = rec.get('tmat')
             if tmat is None:
                 return None
@@ -1885,8 +1889,58 @@ class CellAnalyserTab(QWidget):
         return np.where(inside & in_image & (x_um[None, :] >= 0)
                         & (x_um[None, :] <= 0.5 * rec['length_um']), sampled, np.nan)
 
+    def _load_condensate_masks(self, res_dir, channel):
+        """Read saved Foci Tracker centres and optional detection masks from preprocessing results."""
+        code = 'R' if channel == 'Right Channel (R)' else 'L'
+        csv_path = os.path.join(res_dir, 'foci_centres.csv')
+        if not os.path.isfile(csv_path):
+            self._condensate_load_errors[res_dir, channel] = 'foci_centres.csv not found'
+            return []
+        try:
+            df = pd.read_csv(csv_path)
+        except Exception as exc:
+            self._condensate_load_errors[res_dir, channel] = f'Cannot read foci_centres.csv: {exc}'
+            return []
+        required = {'focus_id', 'detection_channel', 'centroid_x_px', 'centroid_y_px'}
+        if df.empty or not required.issubset(df.columns):
+            self._condensate_load_errors[res_dir, channel] = 'Centre table empty or missing required columns'
+            return []
+        df = df[df['detection_channel'].astype(str).str.strip().isin((channel, code))].copy()
+        if df.empty:
+            self._condensate_load_errors[res_dir, channel] = f'No saved centres for {channel}'
+            return []
+        stack_path = os.path.join(res_dir, f'foci_detection_stack_{code}.tif')
+        arr = self._read_tiff_stack_or_2d(stack_path)
+        if arr is not None and arr.ndim == 2:
+            arr = arr[None, ...]
+        if arr is not None and arr.ndim != 3:
+            arr = None
+        result = []
+        for index, (_, row) in enumerate(df.iterrows()):
+            mx = pd.to_numeric(row['centroid_x_px'], errors='coerce')
+            my = pd.to_numeric(row['centroid_y_px'], errors='coerce')
+            if not np.isfinite(mx) or not np.isfinite(my):
+                continue
+            item = row.to_dict()
+            item['mask'] = None
+            focus_id = pd.to_numeric(row['focus_id'], errors='coerce')
+            if arr is not None and np.isfinite(focus_id):
+                mask_index = int(focus_id) - 1
+                if 0 <= mask_index < len(arr):
+                    mask = arr[mask_index] > 0
+                    if np.any(mask):
+                        item['mask'] = mask
+            item['merged'] = str(item.get('merged', False)).strip().lower() in ('true', '1')
+            item['gaussian_fit_success'] = str(item.get('gaussian_fit_success', False)).strip().lower() in ('true', '1')
+            result.append(item)
+        if not result:
+            self._condensate_load_errors[res_dir, channel] = 'No finite saved condensate centres'
+        elif arr is None:
+            self._condensate_load_errors[res_dir, channel] = 'Centres loaded; individual detection stack unavailable'
+        return result
+
     def _compute_aligned_heatmaps(self, records, grid_info, progress_dlg=None):
-        """Fit one reference channel and apply identical shifts to both channels."""
+        """Align both channels using previously saved Foci Tracker mask centres."""
         fit_channel = self.combo_align_fit_channel.currentText()
         channels = ["Left Channel (L)", "Right Channel (R)"]
         step = grid_info['bin_step_um']
@@ -1898,11 +1952,17 @@ class CellAnalyserTab(QWidget):
         # A separate pole-to-midcell sample is used for fitting each half.
         stacks = {ch: [] for ch in channels}
         profiles = {ch: [] for ch in channels}
+        line_profiles = {ch: [] for ch in channels}
+        line_stats = {'accepted_halves': 0, 'rejected_halves': 0}
         stats = {'total_halves': 0, 'accepted_halves': 0,
                  'rejected_halves': 0, 'missing_reference': 0}
         img_cache = {}
         pixel_size = grid_info['pixel_size']
         fitted_centres = []
+        mask_cache = {}
+        self._condensate_load_errors = {}
+        reject_counts = {'cell_mismatch': 0, 'outside_cell': 0, 'invalid_centre': 0,
+                         'gaussian_quality': 0, 'registration': 0, 'outside_half': 0}
         for idx, rec in enumerate(records):
             if progress_dlg is not None and idx % 20 == 0:
                 if progress_dlg.wasCanceled():
@@ -1917,7 +1977,48 @@ class CellAnalyserTab(QWidget):
                 if path and path not in img_cache:
                     img_cache[path] = self._load_2d_image(path)
                 images[ch] = img_cache.get(path) if path else None
-            if images[fit_channel] is None:
+            half_length = rec['length_um'] / 2.0
+            x_fit = np.arange(step / 2.0, half_length, step)
+            if len(x_fit) >= 8 and images[fit_channel] is not None:
+                for line_pole in (-1, 1):
+                    ref_grid = self._sample_aligned_cell_half(
+                        images[fit_channel], rec, line_pole, x_fit, y_relative,
+                        pixel_size, fit_channel,
+                    )
+                    if ref_grid is None:
+                        line_stats['rejected_halves'] += 1
+                        continue
+                    with warnings.catch_warnings():
+                        warnings.simplefilter('ignore', category=RuntimeWarning)
+                        ref_profile = np.nanmean(ref_grid, axis=0)
+                    line_centre = self._fit_aligned_peak(x_fit, ref_profile)
+                    if line_centre is None:
+                        line_stats['rejected_halves'] += 1
+                        continue
+                    sample_x_line = line_centre + x_relative
+                    line_accepted = False
+                    for line_ch in channels:
+                        if images[line_ch] is None:
+                            continue
+                        line_grid = self._sample_aligned_cell_half(
+                            images[line_ch], rec, line_pole, sample_x_line, y_relative,
+                            pixel_size, line_ch,
+                        )
+                        if line_grid is None or not np.any(np.isfinite(line_grid)):
+                            continue
+                        with warnings.catch_warnings():
+                            warnings.simplefilter('ignore', category=RuntimeWarning)
+                            line_profiles[line_ch].append(np.nanmean(line_grid, axis=0))
+                        line_accepted = True
+                    if line_accepted:
+                        line_stats['accepted_halves'] += 1
+                    else:
+                        line_stats['rejected_halves'] += 1
+            mask_key = (rec['res_dir'], fit_channel)
+            if mask_key not in mask_cache:
+                mask_cache[mask_key] = self._load_condensate_masks(rec['res_dir'], fit_channel)
+            masks = mask_cache[mask_key]
+            if not masks:
                 stats['missing_reference'] += 2
                 continue
             half_length = rec['length_um'] / 2.0
@@ -1926,46 +2027,91 @@ class CellAnalyserTab(QWidget):
                 continue
             for pole in (-1, 1):
                 stats['total_halves'] += 1
-                ref_grid = self._sample_aligned_cell_half(
-                    images[fit_channel], rec, pole, x_fit, y_relative,
-                    pixel_size, fit_channel,
-                )
-                if ref_grid is None:
+                candidates = []
+                theta = np.radians(rec['angle_deg'])
+                for item in masks:
+                    mask = item['mask']
+                    cell_id = str(item.get('cell_id', '')).strip()
+                    if cell_id and cell_id.lower() != 'nan' and cell_id != rec['cell_folder']:
+                        continue
+                    if mask is not None and fit_channel == 'Left Channel (L)' and rec['cell_mask'] is not None and rec['cell_mask'].shape == mask.shape:
+                        overlap = np.count_nonzero(mask & rec['cell_mask'])
+                        if overlap == 0 or overlap / max(np.count_nonzero(mask), 1) < 0.5:
+                            continue
+                    if mask is not None and not np.any(mask):
+                        continue
+                    mx = pd.to_numeric(item.get('centroid_x_px'), errors='coerce')
+                    my = pd.to_numeric(item.get('centroid_y_px'), errors='coerce')
+                    if not np.isfinite(mx) or not np.isfinite(my):
+                        continue
+                    mx, my = float(mx), float(my)
+                    if not item['merged'] and item['gaussian_fit_success']:
+                        r2 = pd.to_numeric(item.get('gaussian_R2'), errors='coerce')
+                        sx = pd.to_numeric(item.get('sigma_x_px'), errors='coerce')
+                        sy = pd.to_numeric(item.get('sigma_y_px'), errors='coerce')
+                        if not all(np.isfinite(v) for v in (r2, sx, sy)):
+                            continue
+                        if r2 < self.spin_align_r2.value():
+                            continue
+                        if not all(self.spin_align_sigma_min.value() <= v * pixel_size <= self.spin_align_sigma_max.value() for v in (sx, sy)):
+                            continue
+                    # SNR is not exported for all methods, so it is not used for saved-centre filtering.
+
+                    if fit_channel == 'Right Channel (R)':
+                        if not self.chk_use_tmat_for_r.isChecked() or rec.get('channel_code') == 'R' and not rec.get('l_avg_path'):
+                            pass
+                        else:
+                            tmat = rec.get('tmat')
+                            if tmat is None:
+                                continue
+                            matrix = np.asarray(tmat, dtype=float)
+                            if matrix.shape == (2, 3):
+                                matrix = np.vstack([matrix, [0.0, 0.0, 1.0]])
+                            if matrix.shape != (3, 3):
+                                continue
+                            try:
+                                point = np.linalg.inv(matrix) @ np.array([mx, my, 1.0])
+                            except np.linalg.LinAlgError:
+                                continue
+                            if abs(point[2]) < 1e-12:
+                                continue
+                            mx, my = float(point[0] / point[2]), float(point[1] / point[2])
+                    along = (mx - rec['cx']) * np.cos(theta) + (my - rec['cy']) * np.sin(theta)
+                    across = -(mx - rec['cx']) * np.sin(theta) + (my - rec['cy']) * np.cos(theta)
+                    if pole * along <= 0 or abs(along) > rec['length_px'] / 2 or abs(across) > rec['width_px'] / 2:
+                        continue
+                    centre_candidate = half_length - pole * along * pixel_size
+                    if 0 <= centre_candidate <= half_length:
+                        candidates.append((centre_candidate, across * pixel_size))
+                if not candidates:
                     stats['rejected_halves'] += 1
                     continue
-                with warnings.catch_warnings():
-                    warnings.simplefilter('ignore', category=RuntimeWarning)
-                    ref_profile = np.nanmean(ref_grid, axis=0)
-                centre = self._fit_aligned_peak(x_fit, ref_profile)
-                if centre is None:
-                    stats['rejected_halves'] += 1
-                    continue
-                # Same fitted centre is applied to both channels; x=0 is the peak.
-                sample_x = centre + x_relative
-                fitted_centres.append((idx, pole, centre))
-                accepted_any = False
-                for ch in channels:
-                    if images[ch] is None:
-                        continue
-                    grid = self._sample_aligned_cell_half(
-                        images[ch], rec, pole, sample_x, y_relative,
-                        pixel_size, ch,
-                    )
-                    if grid is None or not np.any(np.isfinite(grid)):
-                        continue
-                    if self.chk_norm_cell_intensity.isChecked():
-                        norm = np.nanmean(grid)
-                        if np.isfinite(norm) and norm > 0:
-                            grid = grid / norm
-                    stacks[ch].append(grid)
-                    with warnings.catch_warnings():
-                        warnings.simplefilter('ignore', category=RuntimeWarning)
-                        profiles[ch].append(np.nanmean(grid, axis=0))
-                    accepted_any = True
-                if accepted_any:
-                    stats['accepted_halves'] += 1
-                else:
-                    stats['rejected_halves'] += 1
+                for centre, transverse_offset_um in candidates:
+                    sample_x = centre + x_relative
+                    accepted_any = False
+                    for ch in channels:
+                        if images[ch] is None:
+                            continue
+                        grid = self._sample_aligned_cell_half(
+                            images[ch], rec, pole, sample_x, y_relative,
+                            pixel_size, ch, transverse_offset_um=transverse_offset_um,
+                        )
+                        if grid is None or not np.any(np.isfinite(grid)):
+                            continue
+                        if self.chk_norm_cell_intensity.isChecked():
+                            norm = np.nanmean(grid)
+                            if np.isfinite(norm) and norm > 0:
+                                grid = grid / norm
+                        stacks[ch].append(grid)
+                        with warnings.catch_warnings():
+                            warnings.simplefilter('ignore', category=RuntimeWarning)
+                            profiles[ch].append(np.nanmean(grid, axis=0))
+                        accepted_any = True
+                    if accepted_any:
+                        fitted_centres.append((idx, pole, centre, transverse_offset_um))
+                        stats['accepted_halves'] += 1
+                    else:
+                        stats['rejected_halves'] += 1
         averages = {}
         for ch in channels:
             if stacks[ch]:
@@ -1976,7 +2122,8 @@ class CellAnalyserTab(QWidget):
                 averages[ch] = None
         return {'grids': averages, 'profiles': profiles, 'x': x_relative,
                 'y': y_relative, 'stats': stats, 'fit_channel': fit_channel,
-                'fitted_centres': fitted_centres, 'measurements': {}}
+                'fitted_centres': fitted_centres, 'measurements': {},
+                'line_profiles': line_profiles, 'line_stats': line_stats}
 
     def _ensure_aligned_measurement(self):
         cache = self._cached_results
@@ -2014,19 +2161,18 @@ class CellAnalyserTab(QWidget):
                 filtered = filtered[filtered['channel'] == ch]
             if filtered.empty:
                 continue
-            ids = set(filtered['global_track_id'])
-            data = trajectories[trajectories['global_track_id'].isin(ids)].copy()
-            if 'channel' in data.columns:
-                data = data[data['channel'] == ch]
+            valid_keys = set(zip(filtered['field'], filtered['global_track_id']))
+            data = trajectories[trajectories['channel'] == ch].copy()
+            data = data[[key in valid_keys for key in zip(data['field'], data['global_track_id'])]]
             if data.empty:
                 continue
-            d_map = dict(zip(filtered['global_track_id'], filtered['D']))
+            d_map = dict(zip(zip(filtered['field'], filtered['global_track_id']), filtered['D']))
             field_points = {}
             for field, fdf in data.groupby('field'):
                 if mode == 1:
                     xx = fdf['x'].to_numpy(dtype=float)
                     yy = fdf['y'].to_numpy(dtype=float)
-                    values = np.array([d_map.get(t, np.nan) for t in fdf['global_track_id']], dtype=float)
+                    values = np.array([d_map.get((field, t), np.nan) for t in fdf['global_track_id']], dtype=float)
                 else:
                     xs, ys, vs = [], [], []
                     for _, track in fdf.groupby('global_track_id'):
@@ -2043,7 +2189,7 @@ class CellAnalyserTab(QWidget):
                     xx, yy, values = np.asarray(xs), np.asarray(ys), np.asarray(vs)
                 if not len(xx):
                     continue
-                if ch == 'Right Channel (R)' and self.chk_use_tmat_for_r.isChecked():
+                if ch == 'Right Channel (R)' and self.chk_use_tmat_for_r.isChecked() and any(r['field'] == field and r.get('l_avg_path') for r in records):
                     tmat, _ = self.parent.find_transformation_matrix(field) if hasattr(self.parent, 'find_transformation_matrix') else (None, None)
                     if tmat is None:
                         continue
@@ -2060,7 +2206,7 @@ class CellAnalyserTab(QWidget):
                     valid = np.abs(pts[2]) > 1e-12
                     xx, yy, values = pts[0, valid] / pts[2, valid], pts[1, valid] / pts[2, valid], values[valid]
                 field_points[field] = (xx, yy, values)
-            for idx, pole, centre in result['fitted_centres']:
+            for idx, pole, centre, transverse_offset_um in result['fitted_centres']:
                 rec = records[idx]
                 if rec['field'] not in field_points:
                     continue
@@ -2077,6 +2223,7 @@ class CellAnalyserTab(QWidget):
                 aligned_x = from_pole - centre
                 valid = inside & (from_pole >= 0) & (from_pole <= rec['length_um'] / 2) & np.isfinite(values)
                 valid &= (aligned_x >= x_edges[0]) & (aligned_x <= x_edges[-1])
+                transverse_um = transverse_um - transverse_offset_um
                 valid &= (transverse_um >= y_edges[0]) & (transverse_um <= y_edges[-1])
                 if not np.any(valid):
                     continue
@@ -2096,18 +2243,49 @@ class CellAnalyserTab(QWidget):
                 averages[ch] = np.nanmean(np.stack(stacks[ch]), axis=0) if stacks[ch] else None
         result['measurements'][mode] = {'grids': averages, 'profiles': curves}
 
+    def _render_independent_aligned_profiles(self, ax, x, curves, color):
+        if not curves:
+            ax.text(0.5, 0.5, 'No aligned profiles', ha='center', va='center', transform=ax.transAxes)
+            return
+        mat = np.asarray(curves, dtype=float)
+        mode = self.combo_profile_norm.currentText()
+        if mode == 'Mean-Normalized (I / <I>)':
+            means = np.nanmean(mat, axis=1, keepdims=True)
+            mat = mat / np.where(means > 0, means, 1.0)
+        elif mode == 'Min-Max Normalized [0–1]':
+            mins = np.nanmin(mat, axis=1, keepdims=True)
+            spans = np.nanmax(mat, axis=1, keepdims=True) - mins
+            mat = (mat - mins) / np.where(spans > 0, spans, 1.0)
+        for row in mat:
+            ax.plot(x, row, color=color, alpha=0.18, linewidth=0.8)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', category=RuntimeWarning)
+            mean = np.nanmean(mat, axis=0)
+            sd = np.nanstd(mat, axis=0)
+        ax.plot(x, mean, color=color, linewidth=2.3, label=f'Mean (n={len(mat)} halves)')
+        ax.fill_between(x, mean - sd, mean + sd, color=color, alpha=0.22)
+        ax.axvline(0, color='grey', linestyle='--', linewidth=1)
+        ax.set_xlabel('Distance from fitted condensate (µm)')
+        ax.set_ylabel('Intensity (a.u.)')
+        ax.legend(loc='best', fontsize=8)
+
     def _render_aligned_channel(self, ax_heat, ax_profile, result, channel):
         mode_index = self.combo_aligned_colour_by.currentIndex()
         measurement = result if mode_index == 0 else result['measurements'].get(mode_index, {})
         grid = measurement.get('grids', {}).get(channel)
-        curves = measurement.get('profiles', {}).get(channel, [])
+        curves = (result.get('line_profiles', {}).get(channel, []) if mode_index == 0
+                  else measurement.get('profiles', {}).get(channel, []))
         x, y = result['x'], result['y']
         short = 'L' if 'Left' in channel else 'R'
         color = '#008080' if short == 'L' else '#D81B60'
         if grid is None or not np.any(np.isfinite(grid)):
-            for ax in (ax_heat, ax_profile):
-                ax.text(0.5, 0.5, 'No aligned data for this channel',
-                        ha='center', va='center', transform=ax.transAxes)
+            ax_heat.text(0.5, 0.5, 'No 2D condensate centres accepted',
+                         ha='center', va='center', transform=ax_heat.transAxes)
+            if mode_index == 0 and curves:
+                self._render_independent_aligned_profiles(ax_profile, result['x'], curves, color)
+            else:
+                ax_profile.text(0.5, 0.5, 'No aligned profiles',
+                                ha='center', va='center', transform=ax_profile.transAxes)
             return
         cmap = matplotlib.colormaps.get_cmap(self.combo_cmap.currentText()).copy()
         cmap.set_bad('#f4f4f4')
@@ -2123,6 +2301,9 @@ class CellAnalyserTab(QWidget):
         ax_heat.set_title(f'Condensate-Aligned {colour_label} [{short}] (n={len(curves)} halves)')
         ax_heat.set_xlabel('Distance from fitted condensate (µm)')
         ax_heat.set_ylabel('Cell Short Axis (µm)')
+        if not curves:
+            ax_profile.text(0.5, 0.5, 'No aligned profiles', ha='center', va='center', transform=ax_profile.transAxes)
+            return
         mat = np.asarray(curves, dtype=float)
         mode = self.combo_profile_norm.currentText() if mode_index == 0 else 'Raw Intensity (a.u.)'
         if mode == 'Mean-Normalized (I / <I>)':
@@ -2376,7 +2557,7 @@ class CellAnalyserTab(QWidget):
         want_jump = self.chk_plot_heatmap_jump.isChecked() or (active_view == 'jump')
         want_prof = self.chk_plot_line_profiles.isChecked() or (active_view == 'profiles')
         want_morph = self.chk_plot_morphology.isChecked() or (active_view == 'morphology')
-        want_aligned = self.chk_plot_aligned.isChecked() or (active_view == 'aligned')
+        want_aligned = self.chk_plot_aligned.isChecked() or (active_view in ('aligned', 'mask_viewer'))
 
         # Ensure the active view checkbox reflects what was generated
         chk_map = {
@@ -2385,6 +2566,7 @@ class CellAnalyserTab(QWidget):
             'jump': self.chk_plot_heatmap_jump,
             'profiles': self.chk_plot_line_profiles,
             'aligned': self.chk_plot_aligned,
+            'mask_viewer': self.chk_plot_aligned,
             'morphology': self.chk_plot_morphology,
         }
         if active_view in chk_map and not chk_map[active_view].isChecked():
@@ -2676,6 +2858,42 @@ class CellAnalyserTab(QWidget):
                     fig, gs, cache.get('x_prof'), cache.get('prof_dict', {}), channels, row_idx=1, half_mode=True
                 )
 
+        elif view_mode == "mask_viewer":
+            records = cache['records']
+            if not records:
+                self._draw_placeholder("No cells available for mask viewing.")
+                return
+            field_rec = records[0]
+            channels_to_show = channels
+            fig.set_size_inches(max(6.8, len(channels_to_show) * 5.2), 5.2, forward=True)
+            self.canvas.setMinimumSize(int(fig.get_figwidth() * fig.dpi), int(fig.get_figheight() * fig.dpi))
+            for ci, ch in enumerate(channels_to_show):
+                ax = fig.add_subplot(1, len(channels_to_show), ci + 1)
+                path = field_rec['r_avg_path'] if ch == 'Right Channel (R)' else field_rec['l_avg_path']
+                image = self._load_2d_image(path)
+                if not hasattr(self, '_condensate_load_errors'):
+                    self._condensate_load_errors = {}
+                masks = self._load_condensate_masks(field_rec['res_dir'], ch)
+                if image is not None:
+                    ax.imshow(image, cmap='gray', origin='upper')
+                for item in masks:
+                    mask = item['mask']
+                    if mask is None:
+                        continue
+                    if image is not None and mask.shape != image.shape:
+                        continue
+                    ax.contour(mask.astype(float), levels=[0.5], colors='#ff4081', linewidths=1)
+                    yy, xx = np.nonzero(mask)
+                    if len(xx):
+                        mx = pd.to_numeric(item.get('centroid_x_px'), errors='coerce')
+                        my = pd.to_numeric(item.get('centroid_y_px'), errors='coerce')
+                        if np.isfinite(mx) and np.isfinite(my):
+                            color = '#ffae00' if item['merged'] else ('#00ffff' if item['gaussian_fit_success'] else '#ffffff')
+                            ax.plot(float(mx), float(my), '+', color=color, markersize=7)
+                            ax.text(float(mx), float(my), str(item['focus_id']), color=color, fontsize=7)
+                ax.set_title(f"{field_rec['field']} [{ch}] - {len(masks)} masks")
+                ax.set_xlabel('X (px)')
+                ax.set_ylabel('Y (px)')
         elif view_mode == "aligned":
             self._ensure_aligned_measurement()
             result = cache.get('aligned_result')

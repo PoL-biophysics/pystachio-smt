@@ -742,6 +742,8 @@ class FociTrackerTab(QWidget):
         self.batch_other_masks = {}            # field_name -> list of boolean masks in other_chan
         self.last_foci_df = pd.DataFrame()
         self.batch_foci_df = pd.DataFrame()
+        self.batch_intensity_values = []
+        self.batch_field_counts = {}
 
         # Cache of non-foci cell masks from ResultsViewerTab's Track Filtering panel
         self._cell_masks_cache = {}
@@ -784,11 +786,14 @@ class FociTrackerTab(QWidget):
         statistics_content_layout = QVBoxLayout(statistics_content)
         statistics_content_layout.setContentsMargins(0, 0, 0, 0)
         self.shape_canvas = _FociMplCanvas(self, width=9, height=4, dpi=100)
-        self.shape_canvas.setMinimumHeight(360)
+        self.shape_canvas.setMinimumHeight(520)
         statistics_content_layout.addWidget(self.shape_canvas)
         self.intensity_canvas = _FociMplCanvas(self, width=9, height=3, dpi=100)
         self.intensity_canvas.setMinimumHeight(280)
         statistics_content_layout.addWidget(self.intensity_canvas)
+        self.mobility_canvas = _FociMplCanvas(self, width=9, height=4, dpi=100)
+        self.mobility_canvas.setMinimumHeight(360)
+        statistics_content_layout.addWidget(self.mobility_canvas)
         statistics_scroll.setWidget(statistics_content)
         statistics_layout.addWidget(statistics_scroll)
         self.plot_view_stack.addWidget(statistics_page)
@@ -997,8 +1002,6 @@ class FociTrackerTab(QWidget):
         self.spin_shape_bins.setRange(3, 100)
         self.spin_shape_bins.setValue(15)
         self.spin_shape_bins.valueChanged.connect(self._plot_shape_histograms)
-        self.chk_auto_apply_filter = QCheckBox("Apply Registered Mask Filter to Tracks")
-        self.chk_auto_apply_filter.setChecked(True)
 
         self.btn_detect_current = QPushButton("Detect Foci (Current Field)")
         self.btn_detect_current.setStyleSheet(
@@ -1006,13 +1009,7 @@ class FociTrackerTab(QWidget):
         )
         self.btn_detect_current.clicked.connect(self.run_detection_current_field)
 
-        self.btn_register_current = QPushButton("Register Foci Mask (Current Field)")
-        self.btn_register_current.setStyleSheet(
-            "font-weight: bold; background-color: #008080; color: white; padding: 6px;"
-        )
-        self.btn_register_current.clicked.connect(self.register_current_field_mask)
-
-        self.btn_batch_register = QPushButton("Batch Detect & Register All Fields")
+        self.btn_batch_register = QPushButton("Batch Detect Foci (All Fields)")
         self.btn_batch_register.setStyleSheet(
             "font-weight: bold; background-color: #006666; color: white; padding: 6px;"
         )
@@ -1039,7 +1036,7 @@ class FociTrackerTab(QWidget):
 
         form.addRow("Field:", self.combo_field)
         form.addRow("Detection Channel:", self.combo_detect_channel)
-        form.addRow("Register Mask For:", self.combo_register_channel)
+        form.addRow("Transform Masks To:", self.combo_register_channel)
         form.addRow("Detection Method:", self.combo_method)
         form.addRow(self.lbl_image_source, self.combo_image_source)
         form.addRow(self.lbl_early_frames, self.spin_early_frames)
@@ -1074,9 +1071,7 @@ class FociTrackerTab(QWidget):
         form.addRow(self.lbl_blob_response, self.spin_blob_response)
         form.addRow(self.lbl_gaussian_fit_radius, self.spin_gaussian_fit_radius)
         form.addRow(self.lbl_shape_bins, self.spin_shape_bins)
-        form.addRow(self.chk_auto_apply_filter)
         form.addRow(self.btn_detect_current)
-        form.addRow(self.btn_register_current)
         form.addRow(self.btn_batch_register)
         form.addRow(self.btn_save_masks)
         form.addRow(self.btn_export_csv)
@@ -1245,7 +1240,7 @@ class FociTrackerTab(QWidget):
         if hasattr(self.parent, 'edit_mask_pattern'):
             current_pat = self.parent.edit_mask_pattern.text().strip()
             if current_pat != getattr(self.parent, 'applied_mask_pattern', ''):
-                self.parent.search_and_load_masks(refresh=False)
+                pass
 
         applied_pat = str(getattr(self.parent, 'applied_mask_pattern', '')).strip().lower()
         is_foci_pat = applied_pat.startswith('foci_mask_')
@@ -1434,7 +1429,7 @@ class FociTrackerTab(QWidget):
         for s_dir in search_dirs:
             for fpath in sorted(glob.glob(os.path.join(s_dir, "*.[tT][iI][fF]*"))):
                 fname = os.path.basename(fpath).lower()
-                if any(skip in fname for skip in ("mask", "foci_mask", "foci_overlay", "bf", "brightfield", "seg")):
+                if any(skip in fname for skip in ("mask", "foci_mask", "foci_detection", "foci_overlay", "bf", "brightfield", "seg")):
                     continue
 
                 is_avg = ("_avg" in fname or "avg." in fname or "mean" in fname)
@@ -1614,6 +1609,7 @@ class FociTrackerTab(QWidget):
         for rec in raw_records:
             r_copy = dict(rec)
             r_copy['_constituent_count'] = 1
+            r_copy['merged'] = False
             records.append(r_copy)
 
         def _bbox_and_area(mask: np.ndarray):
@@ -1705,6 +1701,14 @@ class FociTrackerTab(QWidget):
                 'area_px': area_m,
                 'D_aggresome_um2_s': d_agg,
                 '_constituent_count': const_count,
+                'merged': True,
+                'gaussian_fit_success': False,
+                'gaussian_R2': np.nan,
+                'sigma_x_px': np.nan,
+                'sigma_y_px': np.nan,
+                'mask_diameter_x_px': np.nan,
+                'mask_diameter_y_px': np.nan,
+                'gaussian_amp': np.nan,
             })
 
             masks[i] = merged_m
@@ -1951,14 +1955,16 @@ class FociTrackerTab(QWidget):
         if not union_by_field:
             return np.array([]), np.array([])
 
-        valid_tids = set(sub_s['global_track_id'].tolist())
+        valid_keys = set(zip(sub_s['field'], sub_s['global_track_id']))
         trks = self.parent.trajectories_df[
             (self.parent.trajectories_df['channel'] == channel_name)
-            & (self.parent.trajectories_df['global_track_id'].isin(valid_tids))
+            & (self.parent.trajectories_df['field'].isin(masks_lookup))
         ]
 
         inside_tids = set()
         for (fld, tid), trk in trks.groupby(['field', 'global_track_id']):
+            if (fld, tid) not in valid_keys:
+                continue
             union_m = union_by_field.get(fld)
             if union_m is None:
                 continue
@@ -1969,9 +1975,9 @@ class FociTrackerTab(QWidget):
             if np.any(in_bounds):
                 frac_in = float(np.sum(union_m[rows[in_bounds], cols[in_bounds]])) / float(len(rows))
                 if frac_in >= 0.5:
-                    inside_tids.add(tid)
+                    inside_tids.add((fld, tid))
 
-        is_in_mask = sub_s['global_track_id'].isin(inside_tids)
+        is_in_mask = pd.Series([key in inside_tids for key in zip(sub_s['field'], sub_s['global_track_id'])], index=sub_s.index)
         d_in = sub_s[is_in_mask]['D'].dropna().values
         d_out = sub_s[~is_in_mask]['D'].dropna().values
         return d_in, d_out
@@ -2370,6 +2376,8 @@ class FociTrackerTab(QWidget):
                 'method': method,
                 'focus_id': f_id,
                 'source_track_ids': rec.get('source_track_ids', ''),
+                'cell_id': rec.get('source_track_ids', '') if method.startswith('1D Gaussian Line-Profile') and str(rec.get('source_track_ids', '')).startswith('cell_') and ',' not in str(rec.get('source_track_ids', '')) else '',
+                'merged': rec.get('merged', False),
                 'n_merged_tracks': rec.get('n_merged_tracks', 1),
                 'colocalized_other_track_ids': rec.get('colocalized_other_track_ids', ''),
                 'centroid_x_px': rec['centroid_x_px'],
@@ -2419,88 +2427,31 @@ class FociTrackerTab(QWidget):
     # MASK SAVING & REGISTRATION INTO RESULTS VIEWER
     # =====================================================================
 
-    def _save_and_register_mask_for_field(
-        self,
-        field_name: str,
-        registered_masks: list,
-        register_chan: str,
-        image_shape: tuple,
-        other_chan_masks: list = None,
-        refresh_viewer: bool = True,
-    ) -> str:
-        """Saves the foci mask TIFF stack/image into the field's results directory and
-        registers it into ResultsViewerTab.field_masks and sidebar mask controls."""
-        if self.parent is None:
+    def _save_foci_centres_for_field(self, field_name: str, foci_df: pd.DataFrame, detected_masks: list = None):
+        """Save per-field centres in detection-channel coordinates alongside mask stacks."""
+        out_dir = self._get_field_results_dir(field_name)
+        if not out_dir:
             return ""
-
-        # Snapshot any cell masks in ResultsViewerTab before replacing field_masks with foci_mask_*
-        self._sync_and_cache_cell_masks()
-
-        chan_code = "R" if register_chan == "Right Channel (R)" else "L"
-        stem = f"foci_mask_{chan_code}"
-        filename = f"{stem}.tif"
-
-        search_dirs = self.parent.get_search_dirs_for_field(field_name)
-        out_dir = search_dirs[0] if search_dirs else self.parent.root_dir
-        os.makedirs(out_dir, exist_ok=True)
-        out_path = os.path.join(out_dir, filename)
-
-        h, w = image_shape
-        if registered_masks:
-            pil_frames = [Image.fromarray((m.astype(np.uint8) * 255)) for m in registered_masks]
-            pil_frames[0].save(
-                out_path,
-                save_all=True,
-                append_images=pil_frames[1:],
-            )
-            info = {
-                'filepath': out_path,
-                'filename': filename,
-                'is_stack': len(registered_masks) > 1,
-                'n_slices': len(registered_masks),
-                'num_objects': len(registered_masks),
-                'shape': (h, w),
-                'object_masks': [m.astype(bool) for m in registered_masks],
-            }
-            self.parent.field_masks[field_name] = info
-        else:
-            Image.fromarray(np.zeros((h, w), dtype=np.uint8)).save(out_path)
-            self.parent.field_masks.pop(field_name, None)
-
-        if self._has_two_channels() and other_chan_masks is not None:
-            other_chan = self._get_other_channel(register_chan)
-            other_code = "R" if other_chan == "Right Channel (R)" else "L"
-            other_path = os.path.join(out_dir, f"foci_mask_{other_code}.tif")
-            if other_chan_masks:
-                other_frames = [Image.fromarray((m.astype(np.uint8) * 255)) for m in other_chan_masks]
-                other_frames[0].save(other_path, save_all=True, append_images=other_frames[1:])
-            else:
-                Image.fromarray(np.zeros((h, w), dtype=np.uint8)).save(other_path)
-
-        if refresh_viewer:
-            self.parent.applied_mask_pattern = stem
-            if hasattr(self.parent, 'edit_mask_pattern'):
-                self.parent.edit_mask_pattern.blockSignals(True)
-                self.parent.edit_mask_pattern.setText(stem)
-                self.parent.edit_mask_pattern.blockSignals(False)
-
-            if hasattr(self.parent, 'combo_mask_channel'):
-                idx = self.parent.combo_mask_channel.findText(register_chan)
-                if idx >= 0:
-                    self.parent.combo_mask_channel.blockSignals(True)
-                    self.parent.combo_mask_channel.setCurrentIndex(idx)
-                    self.parent.combo_mask_channel.blockSignals(False)
-
-            if self.chk_auto_apply_filter.isChecked() and hasattr(self.parent, 'chk_apply_mask'):
-                self.parent.chk_apply_mask.blockSignals(True)
-                self.parent.chk_apply_mask.setChecked(bool(self.parent.field_masks))
-                self.parent.chk_apply_mask.blockSignals(False)
-
-            self.parent.update_mask_info_label()
-            self.parent.recalculate_and_refresh()
-
-        return out_path
-
+        columns = [
+            'field', 'focus_id', 'cell_id', 'detection_channel', 'registered_channel',
+            'method', 'centroid_x_px', 'centroid_y_px', 'gaussian_fit_success',
+            'gaussian_R2', 'sigma_x_px', 'sigma_y_px', 'merged',
+        ]
+        data = foci_df.reindex(columns=columns).copy() if foci_df is not None else pd.DataFrame(columns=columns)
+        data.to_csv(os.path.join(out_dir, 'foci_centres.csv'), index=False)
+        #print(f'[FOCI DEBUG] field={field_name} dir={out_dir} CSV rows={len(data)} detection_channels={data["detection_channel"].value_counts(dropna=False).to_dict()} first_centres={data[["focus_id", "cell_id", "centroid_x_px", "centroid_y_px"]].head(5).to_dict("records")}', flush=True)
+        channel = self.combo_detect_channel.currentText()
+        code = 'R' if channel == 'Right Channel (R)' else 'L'
+        stack_path = os.path.join(out_dir, f'foci_detection_stack_{code}.tif')
+        if detected_masks:
+            channel = self.combo_detect_channel.currentText()
+            code = 'R' if channel == 'Right Channel (R)' else 'L'
+            stack = np.stack([m.astype(np.uint8) * 255 for m in detected_masks], axis=0)
+            self._save_tiff_array(stack_path, stack)
+            #print(f'[FOCI DEBUG] saved stack={stack_path} shape={stack.shape} masks={len(detected_masks)}', flush=True)
+        elif detected_masks is not None and os.path.exists(stack_path):
+            os.remove(stack_path)
+        return os.path.join(out_dir, 'foci_centres.csv')
     # =====================================================================
     # MULTI-FORMAT FOCI MASK EXPORT (BINARY, MULTICOLOUR, STACK, OVERLAY)
     # =====================================================================
@@ -2752,6 +2703,29 @@ class FociTrackerTab(QWidget):
 
         return [bin_path, col_path, stack_path, overlay_png_path, overlay_tif_path]
 
+    def _save_detected_mask_bundles(self, field_name, registered_masks, other_masks):
+        out_dir = self._get_field_results_dir(field_name)
+        if not out_dir:
+            return []
+        primary_chan = self._get_effective_register_channel()
+        other_chan = self._get_other_channel(primary_chan)
+        primary_code = "R" if primary_chan == "Right Channel (R)" else "L"
+        other_code = "R" if other_chan == "Right Channel (R)" else "L"
+        saved = []
+        for chan, code, masks in ((primary_chan, primary_code, registered_masks),
+                                  (other_chan, other_code, other_masks)):
+            if chan == other_chan and not self._has_two_channels():
+                continue
+            img = self._get_frame_average_for_channel(field_name, chan)
+            shape = img.shape[:2] if img is not None else (masks[0].shape if masks else None)
+            if shape is None:
+                continue
+            cells = self._get_cell_masks_for_channel(field_name, chan, shape)
+            saved.extend(self._write_foci_mask_bundle(masks, img, cells, out_dir, chan_suffix=f"_{code}"))
+            if chan == primary_chan:
+                saved.extend(self._write_foci_mask_bundle(masks, img, cells, out_dir, chan_suffix=""))
+        return saved
+
     def save_foci_masks(self):
         """Saves binary TIFF, multicolour TIFF, binary mask stack, and purple-outline
         frame-average overlay (with cell masks) when 'Save Foci Masks' is clicked."""
@@ -2807,8 +2781,8 @@ class FociTrackerTab(QWidget):
             QMessageBox.warning(
                 self,
                 "No Foci Masks",
-                "No detected or registered foci masks are available to save. "
-                "Run 'Detect Foci' or 'Register Foci Mask' first.",
+                "No detected foci masks are available to save. "
+                "Run 'Detect Foci' first.",
             )
             return
 
@@ -2886,9 +2860,13 @@ class FociTrackerTab(QWidget):
         self.last_registered_masks = reg_masks
         self.last_other_channel_masks = other_masks
         self.last_foci_df = foci_df
+        self._save_foci_centres_for_field(field_name, foci_df, det_masks)
+        self._save_detected_mask_bundles(field_name, reg_masks, other_masks)
         self.batch_foci_df = pd.DataFrame()
         self.batch_primary_masks = {}
         self.batch_other_masks = {}
+        self.batch_intensity_values = []
+        self.batch_field_counts = {}
 
         detect_chan = self.combo_detect_channel.currentText()
         register_chan = self._get_effective_register_channel()
@@ -2915,40 +2893,6 @@ class FociTrackerTab(QWidget):
         self.lbl_status.setText(status_html)
         self.plot()
 
-    def register_current_field_mask(self):
-        field_name = self.combo_field.currentText()
-        if not field_name:
-            QMessageBox.warning(self, "No Field", "Please select a field first.")
-            return
-
-        if self.current_field != field_name or (self.last_source_image is None and not self.last_detected_masks):
-            self.run_detection_current_field()
-
-        register_chan = self._get_effective_register_channel()
-        if self.last_registered_masks:
-            shape = self.last_registered_masks[0].shape
-        elif self.last_source_image is not None:
-            shape = self.last_source_image.shape
-        else:
-            shape = (256, 256)
-
-        saved_path = self._save_and_register_mask_for_field(
-            field_name=field_name,
-            registered_masks=self.last_registered_masks,
-            register_chan=register_chan,
-            image_shape=shape,
-            other_chan_masks=self.last_other_channel_masks,
-            refresh_viewer=True,
-        )
-
-        self.lbl_status.setText(
-            f"<b>Registered Foci Mask:</b> {field_name}<br>"
-            f"<b>Target Channel:</b> {register_chan}<br>"
-            f"<b>Foci Masks Registered:</b> {len(self.last_registered_masks)}<br>"
-            f"<b>Saved:</b> {os.path.basename(saved_path)}"
-        )
-        self.plot()
-
     def batch_detect_and_register_all_fields(self):
         if self.parent is None:
             return
@@ -2958,14 +2902,12 @@ class FociTrackerTab(QWidget):
             QMessageBox.warning(self, "No Fields", "No fields available to process.")
             return
 
-        # Cache all field cell masks before batch registration overwrites field_masks
+        # Cache existing cell masks for analysis without changing the active filter
         self._sync_and_cache_cell_masks()
 
         register_chan = self._get_effective_register_channel()
-        chan_code = "R" if register_chan == "Right Channel (R)" else "L"
-        stem = f"foci_mask_{chan_code}"
 
-        progress = QProgressDialog("Detecting and registering foci masks...", "Cancel", 0, len(fields), self)
+        progress = QProgressDialog("Detecting and saving foci masks...", "Cancel", 0, len(fields), self)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setValue(0)
 
@@ -2973,6 +2915,8 @@ class FociTrackerTab(QWidget):
         primary_masks_map = {}
         other_masks_map = {}
         total_foci = 0
+        batch_intensity_values = []
+        batch_field_counts = {}
         current_f = self.combo_field.currentText()
 
         for idx, fld in enumerate(fields):
@@ -2983,24 +2927,19 @@ class FociTrackerTab(QWidget):
             QApplication.processEvents()
 
             src_img, src_desc, det_masks, reg_masks, other_masks, f_df = self.detect_foci_for_field(fld)
-            if reg_masks:
-                shape = reg_masks[0].shape
-            elif src_img is not None:
-                shape = src_img.shape
-            else:
-                shape = (256, 256)
-
-            self._save_and_register_mask_for_field(
-                field_name=fld,
-                registered_masks=reg_masks,
-                register_chan=register_chan,
-                image_shape=shape,
-                other_chan_masks=other_masks,
-                refresh_viewer=False,
-            )
+            self._save_detected_mask_bundles(fld, reg_masks, other_masks)
+            self._save_foci_centres_for_field(fld, f_df, det_masks)
             primary_masks_map[fld] = reg_masks
             other_masks_map[fld] = other_masks
-            total_foci += len(reg_masks)
+            total_foci += len(det_masks)
+            batch_field_counts[fld] = len(det_masks)
+            if src_img is not None:
+                image = np.asarray(src_img, dtype=np.float64)
+                valid = np.isfinite(image)
+                compatible = [m for m in det_masks if m.shape == image.shape]
+                if compatible:
+                    union = np.any(compatible, axis=0)
+                    batch_intensity_values.append((image[union & valid], image[(~union) & valid]))
             if not f_df.empty:
                 all_dfs.append(f_df)
 
@@ -3017,33 +2956,15 @@ class FociTrackerTab(QWidget):
         self.batch_primary_masks = primary_masks_map
         self.batch_other_masks = other_masks_map
 
-        self.parent.applied_mask_pattern = stem
-        if hasattr(self.parent, 'edit_mask_pattern'):
-            self.parent.edit_mask_pattern.blockSignals(True)
-            self.parent.edit_mask_pattern.setText(stem)
-            self.parent.edit_mask_pattern.blockSignals(False)
-
-        if hasattr(self.parent, 'combo_mask_channel'):
-            idx = self.parent.combo_mask_channel.findText(register_chan)
-            if idx >= 0:
-                self.parent.combo_mask_channel.blockSignals(True)
-                self.parent.combo_mask_channel.setCurrentIndex(idx)
-                self.parent.combo_mask_channel.blockSignals(False)
-
-        if self.chk_auto_apply_filter.isChecked() and hasattr(self.parent, 'chk_apply_mask'):
-            self.parent.chk_apply_mask.blockSignals(True)
-            self.parent.chk_apply_mask.setChecked(bool(self.parent.field_masks))
-            self.parent.chk_apply_mask.blockSignals(False)
-
-        self.parent.update_mask_info_label()
-        self.parent.recalculate_and_refresh()
-
+        self.batch_intensity_values = batch_intensity_values
+        self.batch_field_counts = batch_field_counts
         self.lbl_status.setText(
             f"<b>Batch Complete:</b> {len(fields)} field(s)<br>"
             f"<b>Target Channel:</b> {register_chan}<br>"
-            f"<b>Total Foci Registered:</b> {total_foci}"
+            f"<b>Total Foci Detected:</b> {total_foci}"
         )
         self.plot()
+        self.combo_plot_view.setCurrentText("Statistics Plots")
 
     def export_foci_table(self):
         df_to_save = self.batch_foci_df if not self.batch_foci_df.empty else self.last_foci_df
@@ -3370,6 +3291,33 @@ class FociTrackerTab(QWidget):
         self.canvas.draw()
         self._plot_shape_histograms()
         self._plot_pixel_intensity_histogram()
+        self._plot_batch_mobility()
+    def _plot_batch_mobility(self):
+        fig = self.mobility_canvas.fig
+        fig.clf()
+        summary = self._get_all_filtered_summary_df()
+        primary = self._get_effective_register_channel()
+        channels = [primary] + ([self._get_other_channel(primary)] if self._has_two_channels() else [])
+        for index, chan in enumerate(channels, 1):
+            ax = fig.add_subplot(1, len(channels), index)
+            masks = self.batch_primary_masks if chan == primary else self.batch_other_masks
+            single = self.last_registered_masks if chan == primary else self.last_other_channel_masks
+            d_in, d_out = self._partition_channel_diffusion(summary, chan, self.current_field, single, masks)
+            groups, labels, colors = [], [], []
+            for values, label, color in ((d_in, 'Inside', '#00e676'), (d_out, 'Outside', '#40c4ff')):
+                if len(values):
+                    groups.append(values)
+                    labels.append(f'{label} (n={len(values)})')
+                    colors.append(color)
+            if groups:
+                _draw_colored_boxplot(ax, groups, labels, colors)
+            else:
+                ax.text(0.5, 0.5, 'No diffusion measurements', ha='center', va='center', transform=ax.transAxes)
+            ax.set_title(f'Diffusion Inside / Outside [{chan}]', fontsize=9)
+            ax.set_ylabel('D (µm²/s)', fontsize=8)
+        fig.tight_layout(pad=1.2)
+        self.mobility_canvas.draw()
+
     # =====================================================================
     # PIXEL INTENSITY HISTOGRAM (FULL IMAGE / INSIDE VS OUTSIDE FOCI)
     # =====================================================================
@@ -3379,6 +3327,22 @@ class FociTrackerTab(QWidget):
         fig = self.intensity_canvas.fig
         fig.clf()
         ax = fig.add_subplot(111)
+        if self.batch_intensity_values:
+            inside = np.concatenate([v[0] for v in self.batch_intensity_values if v[0].size]) if any(v[0].size for v in self.batch_intensity_values) else np.array([])
+            outside = np.concatenate([v[1] for v in self.batch_intensity_values if v[1].size]) if any(v[1].size for v in self.batch_intensity_values) else np.array([])
+            if inside.size or outside.size:
+                edges = np.histogram_bin_edges(np.concatenate([inside, outside]), bins=50)
+                if inside.size:
+                    ax.hist(inside, bins=edges, density=True, color='#ff4081', alpha=0.55, label=f'Inside Foci (n={inside.size})')
+                if outside.size:
+                    ax.hist(outside, bins=edges, density=True, color='#40c4ff', alpha=0.55, label=f'Outside Foci (n={outside.size})')
+                ax.legend(loc='upper right', fontsize=8)
+            ax.set_title('Batch Pixel Intensity: Inside vs Outside Foci', fontsize=9)
+            ax.set_xlabel('Pixel Intensity', fontsize=8)
+            ax.set_ylabel('Probability Density', fontsize=8)
+            fig.tight_layout(pad=1.2)
+            self.intensity_canvas.draw()
+            return
         img = self.last_source_image
         if img is None:
             ax.text(0.5, 0.5, 'No TIFF image loaded for pixel intensities',
@@ -3433,10 +3397,11 @@ class FociTrackerTab(QWidget):
             ('sigma_x_px', 'Gaussian σx (px)', '#d88a20'),
             ('sigma_y_px', 'Gaussian σy (px)', '#4b9d56'),
             ('mask_diameter_x_px', 'Mask X Diameter (px)', '#4a78c2'),
-            ('mask_diameter_y_px', 'Mask Y Diameter (px)', '#c25a78'),
+              ('mask_diameter_y_px', 'Mask Y Diameter (px)', '#c25a78'),
+              ('gaussian_R2', 'Gaussian R²', '#6a1b9a'),
         ]
         for idx, (column, title, color) in enumerate(specs, 1):
-            ax = fig.add_subplot(2, 4, idx)
+            ax = fig.add_subplot(3, 4, idx)
             if not df.empty and column in df.columns:
                 vals = pd.to_numeric(df[column], errors='coerce').to_numpy(dtype=float)
                 vals = vals[np.isfinite(vals)]
@@ -3450,5 +3415,16 @@ class FociTrackerTab(QWidget):
             ax.set_title(title, fontsize=8)
             ax.set_ylabel('Foci Count', fontsize=8)
             ax.tick_params(labelsize=7)
+        ax = fig.add_subplot(3, 4, 9)
+        counts = list(self.batch_field_counts.values()) if self.batch_field_counts else ([len(self.last_detected_masks)] if self.last_detected_masks else [])
+        if counts:
+            ax.hist(counts, bins=min(bins, max(1, len(set(counts)))), color='#008080', alpha=0.75)
+        ax.set_title('Condensates Per Field', fontsize=8)
+        ax.set_ylabel('Field Count', fontsize=8)
+        ax = fig.add_subplot(3, 4, 10)
+        if not df.empty and 'merged' in df.columns:
+            flags = df['merged'].fillna(False).astype(str).str.lower().isin(('true', '1'))
+            ax.bar(['Unmerged', 'Merged'], [int((~flags).sum()), int(flags.sum())], color=['#2e6da4', '#a050a0'])
+        ax.set_title('Mask Merging', fontsize=8)
         fig.tight_layout(pad=1.2, w_pad=1.0, h_pad=1.5)
         self.shape_canvas.draw()
