@@ -534,32 +534,30 @@ def detect_foci_from_line_profiles(
     max_diam_px: float = 12.0,
     min_r2: float = 0.2,
     symmetry_mode: str = "Both Poles (Halved & Stacked)",
+    source_image: np.ndarray = None,
+    fit_radius: int = 8,
 ):
     """Reads cell_*/line_profile_{L|R}.csv files, fits the 1D Gaussian model via
-    fitting.fit_1d_gaussian_line_profile, and builds 2D circular foci masks."""
+    fitting.fit_1d_gaussian_line_profile, then refines candidate positions using
+    2D anisotropic Gaussian fitting and builds elliptical foci masks."""
     if fit_1d_gaussian_line_profile is None:
         return [], []
-
     h, w = image_shape
     yy_full, xx_full = np.mgrid[0:h, 0:w]
     halve_and_flip = symmetry_mode.startswith("Both Poles")
-
     csv_files = []
     for s_dir in search_dirs:
         csv_files.extend(
             sorted(glob.glob(os.path.join(s_dir, "cell_*", f"line_profile_{channel_code}.csv")))
         )
-
     object_masks = []
     foci_records = []
     f_idx = 0
-
     for csv_path in csv_files:
         try:
             df = pd.read_csv(csv_path)
         except Exception:
             continue
-
         line_cols = [
             f"Channel_{channel_code}_Line_-2",
             f"Channel_{channel_code}_Line_-1",
@@ -569,14 +567,11 @@ def detect_foci_from_line_profiles(
         ]
         if not all(col in df.columns for col in line_cols):
             continue
-
         intensities = df[line_cols].to_numpy(dtype=np.float64).T  # Shape: (5, L)
         full_len = intensities.shape[1]
-
         fit_res = fit_1d_gaussian_line_profile(intensities, halve_and_flip=halve_and_flip)
         if fit_res is None or fit_res["r2_fit"] < min_r2:
             continue
-
         # Recover 2D centerline coordinates (from CSV columns or fallback cell mask skeleton)
         if "Centerline_X" in df.columns and "Centerline_Y" in df.columns:
             cx_arr = df["Centerline_X"].to_numpy(dtype=np.float64)
@@ -590,7 +585,6 @@ def detect_foci_from_line_profiles(
                 continue
             from skimage.morphology import skeletonize
             from skimage.draw import line as sk_line
-
             cmask = np.array(Image.open(mask_path)) > 0
             skel = skeletonize(cmask)
             pts = np.argwhere(skel)
@@ -610,36 +604,101 @@ def detect_foci_from_line_profiles(
             if len(cx_arr) != full_len:
                 cx_arr = np.interp(np.linspace(0, 1, full_len), np.linspace(0, 1, len(cx_arr)), cx_arr)
                 cy_arr = np.interp(np.linspace(0, 1, full_len), np.linspace(0, 1, len(cy_arr)), cy_arr)
-
         cell_name = os.path.basename(os.path.dirname(csv_path))
         x_idx_grid = np.arange(full_len, dtype=np.float64)
         sigma_f = fit_res["sigma"]
-
         for line_pos in fit_res["peak_indices_full"]:
             xc = float(np.interp(line_pos, x_idx_grid, cx_arr))
             yc = float(np.interp(line_pos, x_idx_grid, cy_arr))
-            diam_px = float(np.clip(diam_sigma_mult * sigma_f, min_diam_px, max_diam_px))
-            rad_px = 0.5 * diam_px
 
-            circle_mask = ((xx_full - xc) ** 2 + (yy_full - yc) ** 2) <= (rad_px ** 2)
-            if not np.any(circle_mask):
-                circle_mask[int(np.clip(np.rint(yc), 0, h - 1)), int(np.clip(np.rint(xc), 0, w - 1))] = True
+            fit_success = False
+            fit = None
+
+            if source_image is not None and np.isfinite(xc) and np.isfinite(yc):
+                try:
+                    fit = fit_2d_anisotropic_gaussian(
+                        source_image, xc, yc, box_radius=fit_radius
+                    )
+                    fit_success = (
+                        np.isfinite(fit["r2"])
+                        and np.isfinite(fit["x"])
+                        and np.isfinite(fit["y"])
+                        and np.isfinite(fit["sigma_x"])
+                        and np.isfinite(fit["sigma_y"])
+                        and fit["sigma_x"] > 0
+                        and fit["sigma_y"] > 0
+                        and 0 <= fit["x"] < w
+                        and 0 <= fit["y"] < h
+                    )
+                except Exception:
+                    fit_success = False
+
+            if fit_success:
+                xc = fit["x"]
+                yc = fit["y"]
+                sigma_x = fit["sigma_x"]
+                sigma_y = fit["sigma_y"]
+                sigma_px = float(np.sqrt(sigma_x * sigma_y))
+
+                focus_mask = gaussian_ellipse_mask(
+                    image_shape,
+                    fit,
+                    diam_sigma_mult,
+                    min_diam_px,
+                    max_diam_px,
+                )
+
+                dx = float(np.clip(diam_sigma_mult * sigma_x, min_diam_px, max_diam_px))
+                dy = float(np.clip(diam_sigma_mult * sigma_y, min_diam_px, max_diam_px))
+
+                area = int(np.sum(focus_mask))
+                diam_px = float(2.0 * np.sqrt(area / np.pi))
+
+                extra = {
+                    "sigma_x_px": sigma_x,
+                    "sigma_y_px": sigma_y,
+                    "mask_diameter_x_px": dx,
+                    "mask_diameter_y_px": dy,
+                    "aspect_ratio": max(dx, dy) / min(dx, dy),
+                    "gaussian_amp": fit["amplitude"],
+                    "gaussian_R2": fit["r2"],
+                }
+
+            else:
+                sigma_px = sigma_f
+                diam_px = float(np.clip(diam_sigma_mult * sigma_f, min_diam_px, max_diam_px))
+                rad_px = 0.5 * diam_px
+
+                focus_mask = ((xx_full - xc) ** 2 + (yy_full - yc) ** 2) <= (rad_px ** 2)
+
+                if not np.any(focus_mask):
+                    focus_mask[int(np.clip(np.rint(yc), 0, h - 1)),
+                               int(np.clip(np.rint(xc), 0, w - 1))] = True
+
+                area = int(np.sum(focus_mask))
+
+                extra = {
+                    "gaussian_amp": np.nan,
+                    "gaussian_R2": np.nan,
+                }
 
             f_idx += 1
-            object_masks.append(circle_mask)
+            object_masks.append(focus_mask)
             foci_records.append({
                 "focus_id": f_idx,
                 "source_track_ids": cell_name,
                 "centroid_x_px": xc,
                 "centroid_y_px": yc,
-                "sigma_px": sigma_f,
+                "sigma_px": sigma_px,
                 "equiv_diameter_px": diam_px,
-                "area_px": int(np.sum(circle_mask)),
-                "gaussian_amp": fit_res["amp"],
+                "area_px": area,
                 "gaussian_baseline_C": fit_res["baseline_C"],
-                "gaussian_R2": fit_res["r2_fit"],
+                "line_gaussian_amp": fit_res["amp"],
+                "line_gaussian_R2": fit_res["r2_fit"],
+                "line_gaussian_sigma": sigma_f,
+                "gaussian_fit_success": bool(fit_success),
+                **extra,
             })
-
     return object_masks, foci_records
 
 
@@ -1055,20 +1114,17 @@ class FociTrackerTab(QWidget):
             (self.lbl_max_blob_sigma, self.spin_max_blob_sigma, is_blob),
             (self.lbl_blob_scales, self.spin_blob_scales, is_blob),
             (self.lbl_blob_response, self.spin_blob_response, is_blob),
-            (self.lbl_gaussian_fit_radius, self.spin_gaussian_fit_radius, is_new or is_spot),
+            (self.lbl_gaussian_fit_radius, self.spin_gaussian_fit_radius, is_new or is_spot or is_line_fit),
         ):
             if label is not None:
                 label.setVisible(show)
             widget.setVisible(show)
-
         self.lbl_image_source.setVisible(not is_tracking and not is_line_fit)
         self.combo_image_source.setVisible(not is_tracking and not is_line_fit)
-
         self.lbl_early_frames.setVisible(not is_line_fit)
         self.spin_early_frames.setVisible(not is_line_fit)
         self.lbl_start_frame_offset.setVisible(not is_line_fit)
         self.spin_start_frame_offset.setVisible(not is_line_fit)
-
         self.lbl_min_early_track.setVisible(is_tracking)
         self.spin_min_early_track.setVisible(is_tracking)
         self.chk_coloc_merge.setVisible(is_tracking)
@@ -1077,20 +1133,16 @@ class FociTrackerTab(QWidget):
         self.lbl_coloc_min_frames.setVisible(is_tracking)
         self.spin_coloc_min_frames.setVisible(is_tracking)
         self._on_coloc_merge_toggled(self.chk_coloc_merge.isChecked())
-
         self.lbl_line_fit_r2.setVisible(is_line_fit)
         self.spin_line_fit_r2.setVisible(is_line_fit)
         self.lbl_line_symmetry.setVisible(is_line_fit)
         self.combo_line_symmetry.setVisible(is_line_fit)
-
         self.lbl_snr_thresh.setVisible(is_spot)
         self.spin_snr_thresh.setVisible(is_spot)
-
         self.lbl_diam_mult.setVisible(is_tracking or is_line_fit or is_spot or is_new)
         self.spin_diam_mult.setVisible(is_tracking or is_line_fit or is_spot or is_new)
         self.lbl_diam_bounds.setVisible(is_tracking or is_line_fit or is_spot or is_new)
         self.diam_bounds_widget.setVisible(is_tracking or is_line_fit or is_spot or is_new)
-
         self.lbl_smooth_sigma.setVisible(is_thresh or is_new)
         self.spin_smooth_sigma.setVisible(is_thresh or is_new)
         self.lbl_multiotsu_classes.setVisible(is_multiotsu)
@@ -2095,7 +2147,10 @@ class FociTrackerTab(QWidget):
                 max_diam_px=self.spin_max_diam.value(),
                 min_r2=self.spin_line_fit_r2.value(),
                 symmetry_mode=self.combo_line_symmetry.currentText(),
+                source_image=src_img,
+                fit_radius=self.spin_gaussian_fit_radius.value(),
             )
+
 
         # -----------------------------------------------------------------
         # PIPELINE 2: PYSTACHIO SPOT DETECTION (FRAME AVG OR FRAME 0)
@@ -2337,6 +2392,10 @@ class FociTrackerTab(QWidget):
                 'gaussian_amp': rec.get('gaussian_amp', np.nan),
                 'gaussian_baseline_C': rec.get('gaussian_baseline_C', np.nan),
                 'gaussian_R2': rec.get('gaussian_R2', np.nan),
+                'line_gaussian_amp': rec.get('line_gaussian_amp', np.nan),
+                'line_gaussian_R2': rec.get('line_gaussian_R2', np.nan),
+                'line_gaussian_sigma': rec.get('line_gaussian_sigma', np.nan),
+                'gaussian_fit_success': rec.get('gaussian_fit_success', np.nan),
             }
 
             if has_two_chans:
