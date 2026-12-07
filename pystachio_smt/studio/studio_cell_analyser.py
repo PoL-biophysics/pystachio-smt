@@ -2332,6 +2332,7 @@ class CellAnalyserTab(QWidget):
         ax_heat.set_title(f'Condensate-Aligned {colour_label} [{short}] (n={len(curves)} halves)')
         ax_heat.set_xlabel('Distance from fitted condensate (µm)')
         ax_heat.set_ylabel('Cell Short Axis (µm)')
+        ax_heat.set_xlim(left=-0.5)
         if not curves:
             ax_profile.text(0.5, 0.5, 'No aligned profiles', ha='center', va='center', transform=ax_profile.transAxes)
             return
@@ -2360,6 +2361,7 @@ class CellAnalyserTab(QWidget):
         ax_profile.set_title(f'Condensate-Aligned {colour_label} Line Profiles [{short}]')
         ax_profile.set_xlabel('Distance from fitted condensate (µm)')
         ax_profile.set_ylabel(label)
+        ax_profile.set_xlim(left=-0.5)
         ax_profile.legend(loc='upper right', fontsize=8)
 
     def _render_aligned_radial_profile(self, ax, result, channel):
