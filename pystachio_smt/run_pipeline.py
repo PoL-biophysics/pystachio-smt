@@ -414,17 +414,16 @@ def move_bead_outputs_to_config_dir(
                         print(f"Warning: Could not copy {file_path.name}: {e}", flush=True)
 
 
-def get_bf_index(i: int, video_prefix: str, bf_prefix: str | None) -> int:
+def get_bf_index(i: int, video_prefix: str, bf_prefix: str | None, step: int = 2) -> int:
     """
-    Determine brightfield index based on filename prefixes.
-
-    Same or unspecified BF prefix: use i-1.
-    Different BF prefix: use i.
+    Determine brightfield index based on filename prefixes and step.
+    Step 2: always use i-1.
+    Step 1: use i for different prefixes, otherwise i-1.
     """
     video = str(video_prefix or "").strip().replace("\\", "/")
     bf = str(bf_prefix or "").strip().replace("\\", "/")
 
-    if not bf or bf == video:
+    if step == 2 or not bf or bf == video:
         return i - 1
 
     return i
@@ -435,10 +434,11 @@ def find_pair_files(
     video_prefix: str,
     bf_prefix: str | None = None,
     static_bf_path: Path | None = None,
-    verbose: bool = True
+    verbose: bool = True,
+    step: int = 2
 ) -> tuple[Path | None, Path | None]:
     """Locates FL (index i) and BF (index i-1 or static bf_path) files across flat and nested directories with strict index boundaries."""
-    bf_num = get_bf_index(i, video_prefix, bf_prefix)
+    bf_num = get_bf_index(i, video_prefix, bf_prefix, step)
     effective_bf_prefix = bf_prefix if (bf_prefix and bf_prefix.strip()) else video_prefix
 
     def glob_to_regex(fragment: str) -> str:
@@ -562,7 +562,8 @@ def discover_and_print_pairs(
             video_prefix,
             bf_prefix,
             static_bf_path=static_bf_path,
-            verbose=False
+            verbose=False,
+            step=step
         )
         resolved_pairs.append((i, fl_file, bf_file))
 
@@ -572,7 +573,7 @@ def discover_and_print_pairs(
 
     complete_count = 0
     for pair_idx, (i, fl_file, bf_file) in enumerate(resolved_pairs, 1):
-        bf_num = get_bf_index(i, video_prefix, bf_prefix)
+        bf_num = get_bf_index(i, video_prefix, bf_prefix, step)
         is_complete = bool(fl_file and bf_file)
         if is_complete:
             complete_count += 1
@@ -721,14 +722,14 @@ def step_1_preprocessing(
         pairs_to_run = precomputed_pairs
     else:
         pairs_to_run = [
-            (i, *find_pair_files(root_dir, i, video_prefix, bf_prefix, static_bf_path=static_bf_path))
+            (i, *find_pair_files(root_dir, i, video_prefix, bf_prefix, static_bf_path=static_bf_path, step=step))
             for i in range(start, end + 1, step)
         ]
 
     total_pairs = len(pairs_to_run)
 
     for pair_idx, (i, fl_file, bf_file) in enumerate(pairs_to_run, 1):
-        bf_num = get_bf_index(i, video_prefix, bf_prefix)
+        bf_num = get_bf_index(i, video_prefix, bf_prefix, step)
 
         if not fl_file or not bf_file:
             print(f"Skipping Pair {pair_idx}/{total_pairs} (Index {i}): No matching FL/BF pair found.", flush=True)
