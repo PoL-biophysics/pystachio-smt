@@ -123,7 +123,7 @@ class ConfigSelectionDialog(QDialog):
             rel_path = os.path.relpath(filepath)
             details = []
             if 'pixel_size' in cfg: details.append(f"Pixel: {cfg['pixel_size']} μm")
-            if 'frame_time' in cfg: details.append(f"Frame: {cfg['frame_time']} ms")
+            if 'frame_time' in cfg: details.append(f"Frame: {float(cfg['frame_time']) * 1000:.3f} ms")
             if 'alex' in cfg: details.append(f"ALEX: {cfg['alex']}")
             if 'num_channels' in cfg: details.append(f"Channels: {cfg['num_channels']}")
             if 'roi_file' in cfg: details.append(f"ROI: {os.path.basename(cfg['roi_file'])}")

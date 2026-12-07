@@ -265,6 +265,7 @@ class ResultsViewerTab(QWidget):
         self.root_dir = os.path.abspath(root_dir) if root_dir else ""
         self.loc_precision = None  # μm
         self.config_channel = "Left Channel (L)"
+        self.selected_config_path = None
         self._jump_binning_mode = "bin_size"  # "bin_size" (default, √2·σ or manual) or "num_bins"
 
         # Data containers
@@ -684,6 +685,9 @@ class ResultsViewerTab(QWidget):
         track_layout.addRow("Mask Channel:", self.combo_mask_channel)
         track_layout.addRow(self.lbl_mask_info)
         track_layout.addRow(self.btn_apply_track_filters)
+        self.btn_save_filters_config = QPushButton("Save Filters to Config")
+        self.btn_save_filters_config.clicked.connect(self.save_filters_to_config)
+        track_layout.addRow(self.btn_save_filters_config)
         track_group.setLayout(track_layout)
         sidebar_layout.addWidget(track_group)
 
@@ -2491,6 +2495,117 @@ class ResultsViewerTab(QWidget):
             print(f"Error transforming track coordinates: {e}")
             return x, y
 
+    # ================= FILTER CONFIGURATION =================
+    def _filter_config_widgets(self):
+        return {
+            'filter_min_track_length': self.spin_min_len,
+            'filter_max_track_length': self.spin_max_len,
+            'filter_min_snr': self.spin_min_snr,
+            'filter_max_snr': self.spin_max_snr,
+            'filter_start_frame': self.spin_start_frame,
+            'filter_end_frame': self.spin_end_frame,
+            'filter_min_diff_loc_precision': self.spin_min_diff_loc_prec,
+            'filter_max_diff_loc_precision': self.spin_max_diff_loc_prec,
+            'filter_min_spot_precision': self.spin_min_spot_prec,
+            'filter_max_spot_precision': self.spin_max_spot_prec,
+            'filter_max_radial_distance': self.spin_max_radial_dist,
+            'filter_remove_negative_d': self.chk_remove_neg,
+            'filter_apply_mask': self.chk_apply_mask,
+            'filter_remove_radial_cells': self.chk_remove_radial_cells,
+            'filter_mask_pattern': self.edit_mask_pattern,
+            'filter_mask_channel': self.combo_mask_channel,
+            'filter_isingle_l_enabled': self.chk_filter_intensity_L,
+            'filter_isingle_r_enabled': self.chk_filter_intensity_R,
+            'filter_isingle_l_value': self.spin_isingle_L,
+            'filter_isingle_r_value': self.spin_isingle_R,
+        }
+    def _filter_config_values(self):
+        values = {}
+        for key, widget in self._filter_config_widgets().items():
+            if isinstance(widget, QCheckBox):
+                values[key] = widget.isChecked()
+            elif isinstance(widget, QLineEdit):
+                values[key] = widget.text().strip()
+            elif isinstance(widget, QComboBox):
+                values[key] = widget.currentText()
+            else:
+                values[key] = widget.value()
+        return values
+    def _restore_filter_config(self, config):
+        widgets = self._filter_config_widgets()
+        for key, widget in widgets.items():
+            if key not in config:
+                continue
+            value = config[key]
+            previous = widget.blockSignals(True)
+            try:
+                if isinstance(widget, QCheckBox):
+                    widget.setChecked(bool(value))
+                elif isinstance(widget, QLineEdit):
+                    widget.setText(str(value))
+                elif isinstance(widget, QComboBox):
+                    idx = widget.findText(str(value))
+                    if idx >= 0:
+                        widget.setCurrentIndex(idx)
+                else:
+                    widget.setValue(value)
+            finally:
+                widget.blockSignals(previous)
+        # Mask search normally enables the checkbox automatically; restore the
+        # explicitly saved enabled state after searching.
+        if 'filter_mask_pattern' in config:
+            self.search_and_load_masks(refresh=False)
+            if 'filter_apply_mask' in config:
+                wanted = bool(config['filter_apply_mask'])
+                available = bool(self.field_masks) or self.global_mask is not None
+                self.chk_apply_mask.blockSignals(True)
+                self.chk_apply_mask.setChecked(wanted and available)
+                self.chk_apply_mask.blockSignals(False)
+                if wanted and not available:
+                    QMessageBox.warning(self, "Mask Filter Not Restored",
+                                        "Saved mask filtering was enabled, but no matching masks were found. The mask filter is disabled.")
+        self.update_mask_info_label()
+    def save_filters_to_config(self):
+        filepath = self.selected_config_path
+        if not filepath or not os.path.isfile(filepath):
+            QMessageBox.warning(self, "No Config Selected",
+                                "No existing experiment configuration file is selected. Load an experiment with a config file first.")
+            return
+        values = self._filter_config_values()
+        try:
+            with open(filepath, 'r', encoding='utf-8') as f:
+                original = f.readlines()
+            # Preserve unrelated lines verbatim, including their whitespace.
+            # Replace previously saved filter keys without creating duplicates.
+            remaining = dict(values)
+            output = []
+            for line in original:
+                match = re.match(r'^(\s*)(filter_[a-z0-9_]+)(\s*[=:]\s*)(.*?)(\r?\n?)$', line, re.I)
+                if match and match.group(2).lower() in values:
+                    key = match.group(2).lower()
+                    if key in remaining:
+                        output.append(f"{match.group(1)}{match.group(2)}{match.group(3)}{values[key]}{match.group(5)}")
+                        remaining.pop(key)
+                    continue
+                output.append(line)
+            if remaining:
+                if output and not output[-1].endswith(('\n', '\r')):
+                    output.append('\n')
+                output.extend(f"{key} = {value}\n" for key, value in remaining.items())
+            # Atomic replacement avoids leaving a partially written config.
+            import tempfile
+            fd, temp_path = tempfile.mkstemp(prefix='.filters_', suffix='.tmp', dir=os.path.dirname(filepath))
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+                    f.writelines(output)
+                os.replace(temp_path, filepath)
+            finally:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+        except Exception as e:
+            QMessageBox.critical(self, "Save Filters Failed", f"Could not save filters to config:\n{e}")
+            return
+        QMessageBox.information(self, "Filters Saved", f"Saved current filters to:\n{filepath}")
     # ================= CONFIG PARSING =================
 
     def parse_config_file(self, filepath):
@@ -2524,7 +2639,22 @@ class ResultsViewerTab(QWidget):
                     key = key.strip().lower().replace(' ', '_')
                     val = val.strip()
 
-                    if key in PIXEL_KEYS:
+                    if key in self._filter_config_widgets():
+                        widget = self._filter_config_widgets()[key]
+                        try:
+                            if isinstance(widget, QCheckBox):
+                                if val.lower() not in ('true', 'false', '1', '0', 'yes', 'no', 'on', 'off'):
+                                    continue
+                                config[key] = val.lower() in ('true', '1', 'yes', 'on')
+                            elif isinstance(widget, (QLineEdit, QComboBox)):
+                                config[key] = val
+                            elif isinstance(widget, QSpinBox):
+                                config[key] = int(val)
+                            else:
+                                config[key] = float(val)
+                        except ValueError:
+                            print(f"Invalid filter config value for {key}: {val}")
+                    elif key in PIXEL_KEYS:
                         m = re.search(r"[-+]?\d*\.\d+|\d+", val)
                         if m:
                             config['pixel_size'] = float(m.group())
@@ -2940,18 +3070,26 @@ class ResultsViewerTab(QWidget):
                 parsed_configs[cfg_file] = cfg
 
         selected_cfg = {}
+        self.selected_config_path = None
         cached_path = getattr(QApplication.instance(), '_pystachio_selected_config', None)
 
         if isinstance(cached_path, str) and cached_path in parsed_configs:
             selected_cfg = parsed_configs[cached_path]
+            self.selected_config_path = cached_path
         elif len(parsed_configs) == 1:
-            selected_cfg = list(parsed_configs.values())[0]
+            self.selected_config_path = next(iter(parsed_configs))
+            selected_cfg = parsed_configs[self.selected_config_path]
         elif len(parsed_configs) > 1:
             if self.has_config_conflicts(parsed_configs):
-                selected_cfg = list(parsed_configs.values())[0]
+                self.selected_config_path = next(iter(parsed_configs))
+                selected_cfg = parsed_configs[self.selected_config_path]
             else:
+                # Keep the existing merged acquisition values, but use one
+                # concrete file as the filter save/load target.
+                self.selected_config_path = next(iter(parsed_configs))
                 for cfg in parsed_configs.values():
-                    selected_cfg.update(cfg)
+                    selected_cfg.update({k: v for k, v in cfg.items() if not k.startswith('filter_')})
+                selected_cfg.update({k: v for k, v in parsed_configs[self.selected_config_path].items() if k.startswith('filter_')})
 
         if selected_cfg:
             if 'pixel_size' in selected_cfg:
@@ -3057,7 +3195,9 @@ class ResultsViewerTab(QWidget):
             self.populate_sample_dropdown([])
 
         self.update_channel_visibility()
-        self.refresh_all_plots()
+        if selected_cfg:
+            self._restore_filter_config(selected_cfg)
+        self.recalculate_and_refresh()
 
     def _read_dat_floats(self, filepath):
         """Helper to parse numeric float values from iSingle .dat files."""
@@ -4322,6 +4462,19 @@ class ResultsViewerTab(QWidget):
     
             self.plot_diffusion_histogram(summary_df)
 
+    @staticmethod
+    def _kde_with_bin_width(data, bin_width):
+        data = np.asarray(data, dtype=float)
+        if len(data) < 2:
+            return None
+        std = np.std(data, ddof=1)
+        if not np.isfinite(std) or std <= 0:
+            return None
+        try:
+            return gaussian_kde(data, bw_method='scott')
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+
     def plot_diffusion_histogram(self, summary_df):
         ax = self.diff_canvas.axes
         ax.clear()
@@ -4356,6 +4509,10 @@ class ResultsViewerTab(QWidget):
             else:
                 bins = self.spin_bins.value()
 
+        if isinstance(bins, np.ndarray):
+            kde_bin_width = float(np.mean(np.diff(bins)))
+        else:
+            kde_bin_width = float(np.ptp(valid_vals) / bins) if np.ptp(valid_vals) > 0 else 0.0
         is_overlay = self.channel_selector.isVisible() and selected_chan == "Both Channels (Overlay)" and summary_df['channel'].nunique() > 1
 
         if is_overlay:
@@ -4370,9 +4527,13 @@ class ResultsViewerTab(QWidget):
                 if self.chk_kde.isChecked() and len(df_L) > 1:
                     data_L = df_L[val_col].dropna().values
                     x_grid_L = np.linspace(data_L.min(), data_L.max(), 300)
-                    kde_L = gaussian_kde(data_L)
-                    b_w_L = np.mean(np.diff(bins)) if isinstance(bins, np.ndarray) and len(bins) > 1 else 1.0
-                    ax.plot(x_grid_L, kde_L(x_grid_L) * len(data_L) * b_w_L, color='#004D4D', linewidth=2, label="Left KDE")
+
+                    b_w_L = kde_bin_width
+
+                    kde_L = self._kde_with_bin_width(data_L, b_w_L)
+
+                    if kde_L is not None:
+                        ax.plot(x_grid_L, kde_L(x_grid_L) * len(data_L) * b_w_L, color='#004D4D', linewidth=2, label="Left KDE")
 
             if not df_R.empty:
                 ax.hist(
@@ -4382,9 +4543,13 @@ class ResultsViewerTab(QWidget):
                 if self.chk_kde.isChecked() and len(df_R) > 1:
                     data_R = df_R[val_col].dropna().values
                     x_grid_R = np.linspace(data_R.min(), data_R.max(), 300)
-                    kde_R = gaussian_kde(data_R)
-                    b_w_R = np.mean(np.diff(bins)) if isinstance(bins, np.ndarray) and len(bins) > 1 else 1.0
-                    ax.plot(x_grid_R, kde_R(x_grid_R) * len(data_R) * b_w_R, color='#880e4f', linewidth=2, label="Right KDE")
+
+                    b_w_R = kde_bin_width
+
+                    kde_R = self._kde_with_bin_width(data_R, b_w_R)
+
+                    if kde_R is not None:
+                        ax.plot(x_grid_R, kde_R(x_grid_R) * len(data_R) * b_w_R, color='#880e4f', linewidth=2, label="Right KDE")
         else:
             ax.hist(
                 summary_df[val_col].dropna().values, bins=bins, color='#008080', alpha=0.45,
@@ -4394,9 +4559,13 @@ class ResultsViewerTab(QWidget):
             if self.chk_kde.isChecked() and len(summary_df) > 1:
                 data = summary_df[val_col].dropna().values
                 x_grid = np.linspace(data.min(), data.max(), 300)
-                kde = gaussian_kde(data)
-                b_width = np.mean(np.diff(bins)) if isinstance(bins, np.ndarray) and len(bins) > 1 else 1.0
-                ax.plot(x_grid, kde(x_grid) * len(data) * b_width, color='#004D4D', linewidth=2, label="KDE Distribution")
+
+                b_width = kde_bin_width
+
+                kde = self._kde_with_bin_width(data, b_width)
+
+                if kde is not None:
+                    ax.plot(x_grid, kde(x_grid) * len(data) * b_width, color='#004D4D', linewidth=2, label="KDE Distribution")
 
         if self.diff_fit_results and not use_log:
             d_clean = summary_df['D'].dropna().values
@@ -4895,9 +5064,10 @@ class ResultsViewerTab(QWidget):
                 )
                 if self.chk_kde_jump.isChecked() and len(jumps_L) > 1:
                     x_grid_L = np.linspace(jumps_L.min(), jumps_L.max(), 300)
-                    kde_L = gaussian_kde(jumps_L)
                     b_w_L = np.mean(np.diff(bin_edges))
-                    ax.plot(x_grid_L, kde_L(x_grid_L) * len(jumps_L) * b_w_L, color='#004D4D', linewidth=2, label="Left KDE")
+                    kde_L = self._kde_with_bin_width(jumps_L, b_w_L)
+                    if kde_L is not None:
+                        ax.plot(x_grid_L, kde_L(x_grid_L) * len(jumps_L) * b_w_L, color='#004D4D', linewidth=2, label="Left KDE")
 
             if len(jumps_R) > 0:
                 ax.hist(
@@ -4906,9 +5076,10 @@ class ResultsViewerTab(QWidget):
                 )
                 if self.chk_kde_jump.isChecked() and len(jumps_R) > 1:
                     x_grid_R = np.linspace(jumps_R.min(), jumps_R.max(), 300)
-                    kde_R = gaussian_kde(jumps_R)
                     b_w_R = np.mean(np.diff(bin_edges))
-                    ax.plot(x_grid_R, kde_R(x_grid_R) * len(jumps_R) * b_w_R, color='#880e4f', linewidth=2, label="Right KDE")
+                    kde_R = self._kde_with_bin_width(jumps_R, b_w_R)
+                    if kde_R is not None:
+                        ax.plot(x_grid_R, kde_R(x_grid_R) * len(jumps_R) * b_w_R, color='#880e4f', linewidth=2, label="Right KDE")
 
             jumps = all_jumps
         else:
@@ -4926,9 +5097,10 @@ class ResultsViewerTab(QWidget):
 
             if self.chk_kde_jump.isChecked() and len(jumps) > 1:
                 x_grid = np.linspace(jumps.min(), jumps.max(), 300)
-                kde = gaussian_kde(jumps)
                 b_width = np.mean(np.diff(bin_edges)) if len(bin_edges) > 1 else 1.0
-                ax.plot(x_grid, kde(x_grid) * len(jumps) * b_width, color='#004D4D', linewidth=2, label="Jump KDE")
+                kde = self._kde_with_bin_width(jumps, b_width)
+                if kde is not None:
+                    ax.plot(x_grid, kde(x_grid) * len(jumps) * b_width, color='#004D4D', linewidth=2, label="Jump KDE")
 
         if self.jump_fit_results and len(jumps) > 0:
             x_grid = np.linspace(jumps.min(), jumps.max(), 350)
