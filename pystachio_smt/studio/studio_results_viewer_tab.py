@@ -270,6 +270,10 @@ class ResultsViewerTab(QWidget):
 
         # Data containers
         self.trajectories_df = pd.DataFrame()
+        self.linked_trajectories_df = pd.DataFrame()
+        self.unlinked_trajectories_df = pd.DataFrame()
+        self.colocalisation_pairs_df = pd.DataFrame()
+        self._coloc_ready = False
         self.diffusion_summary_df = pd.DataFrame()
         self.precomputed_diff_coeff_map = {}  # global_track_id -> D from *_diff_coeff_data.tsv
         self.diff_loc_precision_map = {}      # global_track_id -> diffusion coeff loc precision
@@ -690,6 +694,48 @@ class ResultsViewerTab(QWidget):
         track_layout.addRow(self.btn_save_filters_config)
         track_group.setLayout(track_layout)
         sidebar_layout.addWidget(track_group)
+
+        # 5a2. Optional trajectory colocalisation
+        self.coloc_group = QGroupBox("Trajectory Colocalisation")
+        coloc_layout = QFormLayout()
+        self.spin_coloc_distance = NoScrollDoubleSpinBox()
+        self.spin_coloc_distance.setRange(0.01, 100.0)
+        self.spin_coloc_distance.setDecimals(2)
+        self.spin_coloc_distance.setValue(2.0)
+        self.spin_coloc_distance.setSuffix(" px")
+        self.spin_coloc_frames = NoScrollSpinBox()
+        self.spin_coloc_frames.setRange(1, 10000)
+        self.spin_coloc_frames.setValue(3)
+        self.spin_coloc_overlap = NoScrollDoubleSpinBox()
+        self.spin_coloc_overlap.setRange(0.0, 1.0)
+        self.spin_coloc_overlap.setDecimals(2)
+        self.spin_coloc_overlap.setSingleStep(0.05)
+        self.spin_coloc_overlap.setValue(0.75)
+        self.spin_coloc_offset = NoScrollSpinBox()
+        self.spin_coloc_offset.setRange(-1000, 1000)
+        self.spin_coloc_offset.setValue(0)
+        self.spin_coloc_offset.setToolTip("Compare L frame f with R frame f + offset")
+        self.btn_colocalise = QPushButton("Colocalise Tracks")
+        self.btn_colocalise.clicked.connect(self.colocalise_tracks)
+        self.combo_coloc_population = NoScrollComboBox()
+        self.combo_coloc_population.addItems([
+            "Total Trajectories", "Linked Trajectories", "Unlinked Trajectories"
+        ])
+        self.combo_coloc_population.currentIndexChanged.connect(self._on_coloc_selection_changed)
+        self.lbl_coloc_status = QLabel("Not run. Showing all trajectories.")
+        self.lbl_coloc_status.setWordWrap(True)
+        coloc_layout.addRow("Maximum Distance:", self.spin_coloc_distance)
+        coloc_layout.addRow("Minimum Linked Frames:", self.spin_coloc_frames)
+        coloc_layout.addRow("Minimum Gaussian Overlap:", self.spin_coloc_overlap)
+        coloc_layout.addRow("R Frame Offset:", self.spin_coloc_offset)
+        coloc_layout.addRow(self.btn_colocalise)
+        coloc_layout.addRow("Trajectory Population:", self.combo_coloc_population)
+        coloc_layout.addRow(self.lbl_coloc_status)
+        self.coloc_group.setLayout(coloc_layout)
+        sidebar_layout.addWidget(self.coloc_group)
+        for widget in (self.spin_coloc_distance, self.spin_coloc_frames,
+                       self.spin_coloc_overlap, self.spin_coloc_offset):
+            widget.valueChanged.connect(self._invalidate_colocalisation)
 
         # 5b. iSINGLE TRACK FILTERING BOX
         # L and R channel cutoffs can be enabled independently.
@@ -2861,6 +2907,7 @@ class ResultsViewerTab(QWidget):
         self.recalculate_and_refresh()
 
     def on_sample_changed(self):
+        self._invalidate_colocalisation()
         self.clear_fits()
         self.update_field_selector_items()
         self.update_channel_visibility()
@@ -2871,6 +2918,7 @@ class ResultsViewerTab(QWidget):
         self.refresh_all_plots()
         
     def on_intensity_filter_changed(self):
+        self._invalidate_colocalisation()
         self.clear_fits()
         self.refresh_all_plots()
 
@@ -2939,6 +2987,7 @@ class ResultsViewerTab(QWidget):
     def apply_selected_fields(self):
         """Applies checked fields and refreshes fits and plots."""
         self.applied_selected_fields = self._get_checked_fields()
+        self._invalidate_colocalisation()
         self._update_selected_fields_button_state()
         self.clear_fits()
         self.cell_analyser_tab.sync_field_from_parent()
@@ -2946,6 +2995,7 @@ class ResultsViewerTab(QWidget):
         self.refresh_all_plots()
 
     def on_field_changed(self):
+        self._invalidate_colocalisation()
         is_multi = (self.field_selector.currentText() == "-- Selected Fields --")
         self.selected_fields_container.setVisible(is_multi)
         self.update_mask_info_label()
@@ -3056,6 +3106,7 @@ class ResultsViewerTab(QWidget):
         return metric_map
     
     def scan_and_load_directory(self):
+        self._invalidate_colocalisation()
         """Scans directory for config files and field results folders containing trajectories."""
         if not self.root_dir or not os.path.exists(self.root_dir):
             return
@@ -3755,6 +3806,7 @@ class ResultsViewerTab(QWidget):
         return best_object_id > 0, best_object_id
     
     def recalculate_and_refresh(self):
+        self._invalidate_colocalisation()
         self.clear_fits()
 
         if self.trajectories_df.empty:
@@ -4122,7 +4174,116 @@ class ResultsViewerTab(QWidget):
         self.chk_remove_neg.setText(f"Remove Negative D (D ≤ 0): {num_negative}")
         self.refresh_all_plots()
 
-    def get_filtered_summary_df(self, apply_field_filter=True, apply_channel_filter=True):
+    def _invalidate_colocalisation(self, *args):
+        self._coloc_ready = False
+        self.linked_trajectories_df = pd.DataFrame()
+        self.unlinked_trajectories_df = pd.DataFrame()
+        self.colocalisation_pairs_df = pd.DataFrame()
+        if hasattr(self, 'lbl_coloc_status'):
+            self.lbl_coloc_status.setText("Settings or filters changed. Run Colocalise Tracks again.")
+        if hasattr(self, 'combo_coloc_population'):
+            self.combo_coloc_population.blockSignals(True)
+            self.combo_coloc_population.setCurrentIndex(0)
+            self.combo_coloc_population.blockSignals(False)
+
+    def _on_coloc_selection_changed(self, index=0):
+        if not self._coloc_ready and index != 0:
+            self.combo_coloc_population.blockSignals(True)
+            self.combo_coloc_population.setCurrentIndex(0)
+            self.combo_coloc_population.blockSignals(False)
+            self.lbl_coloc_status.setText("Run Colocalise Tracks before selecting subsets.")
+        self.clear_fits()
+        self.refresh_all_plots()
+
+    def colocalise_tracks(self):
+        """Classify eligible L/R tracks using PySTACHIO linker distance and Gaussian overlap rules.
+
+        Coordinates are compared in L space; a pair qualifies when enough distinct
+        matching frames satisfy both thresholds. Pair membership is many-to-many.
+        """
+        from collections import defaultdict
+        if self.trajectories_df.empty or self.diffusion_summary_df.empty:
+            QMessageBox.warning(self, "No Data", "Load trajectories before colocalisation.")
+            return
+        eligible = self.get_filtered_summary_df(apply_channel_filter=False, apply_coloc_filter=False)
+        if eligible.empty:
+            QMessageBox.warning(self, "No Data", "No tracks survive the current filters.")
+            return
+        source = self.trajectories_df[
+            self.trajectories_df['global_track_id'].isin(eligible['global_track_id'])
+        ].copy()
+        if not {'sample', 'field', 'channel', 'frame', 'x', 'y', 'global_track_id'}.issubset(source.columns):
+            QMessageBox.warning(self, "Missing Data", "Required trajectory coordinate columns are missing.")
+            return
+        linked = set()
+        pairs = []
+        distance_limit = self.spin_coloc_distance.value()
+        overlap_limit = self.spin_coloc_overlap.value()
+        minimum_frames = self.spin_coloc_frames.value()
+        offset = self.spin_coloc_offset.value()
+        # The postprocessing linker uses spot Gaussian widths. Here the measured
+        # per-spot precision (nm) supplies Gaussian sigma; fallback is the GUI sigma.
+        sigma_default = max(self._get_effective_loc_precision_um() / self.spin_pixel_size.value(), 1e-6)
+        for (sample, field), group in source.groupby(['sample', 'field'], sort=False):
+            left = group[group['channel'] == 'Left Channel (L)'].copy()
+            right = group[group['channel'] == 'Right Channel (R)'].copy()
+            if left.empty or right.empty:
+                continue
+            tmat, path = self.find_transformation_matrix(field)
+            if tmat is None:
+                QMessageBox.warning(self, "Registration Missing",
+                                    f"No transformation_matrix.npy for field {field}. "
+                                    "Colocalisation has not been applied. Register channels first.")
+                return
+            right['x'], right['y'] = self.transform_track_coordinates(
+                right['x'].to_numpy(), right['y'].to_numpy(), tmat)
+            left['match_frame'] = pd.to_numeric(left['frame'], errors='coerce')
+            right['match_frame'] = pd.to_numeric(right['frame'], errors='coerce') - offset
+            def sigma(df):
+                if {'precision_x', 'precision_y'}.issubset(df.columns):
+                    sx = pd.to_numeric(df['precision_x'], errors='coerce').to_numpy(dtype=float)
+                    sy = pd.to_numeric(df['precision_y'], errors='coerce').to_numpy(dtype=float)
+                    val = (sx + sy) / (2000.0 * self.spin_pixel_size.value())
+                    return np.where(np.isfinite(val) & (val > 0), val, sigma_default)
+                return np.full(len(df), sigma_default)
+            counts = defaultdict(set)
+            for frame, lframe in left.groupby('match_frame'):
+                rframe = right[right['match_frame'] == frame]
+                if rframe.empty:
+                    continue
+                lxy = lframe[['x', 'y']].to_numpy(dtype=float)
+                rxy = rframe[['x', 'y']].to_numpy(dtype=float)
+                ls = sigma(lframe)
+                rs = sigma(rframe)
+                for i, (lx, ly) in enumerate(lxy):
+                    if not np.isfinite([lx, ly]).all():
+                        continue
+                    d2 = (rxy[:, 0] - lx) ** 2 + (rxy[:, 1] - ly) ** 2
+                    overlap = np.exp(-d2 / (2.0 * (ls[i] ** 2 + rs ** 2)))
+                    matches = np.flatnonzero((d2 <= distance_limit ** 2) &
+                                             (overlap >= overlap_limit) & np.isfinite(d2))
+                    for j in matches:
+                        lid = lframe.iloc[i]['global_track_id']
+                        rid = rframe.iloc[j]['global_track_id']
+                        counts[(lid, rid)].add(frame)
+            for (lid, rid), frames in counts.items():
+                if len(frames) >= minimum_frames:
+                    linked.update((lid, rid))
+                    pairs.append({'sample': sample, 'field': field,
+                                  'left_track_id': lid, 'right_track_id': rid,
+                                  'n_frames': len(frames)})
+        self.colocalisation_pairs_df = pd.DataFrame(pairs, columns=[
+            'sample', 'field', 'left_track_id', 'right_track_id', 'n_frames'])
+        self.linked_trajectories_df = source[source['global_track_id'].isin(linked)].copy()
+        self.unlinked_trajectories_df = source[~source['global_track_id'].isin(linked)].copy()
+        self._coloc_ready = True
+        self.lbl_coloc_status.setText(
+            f"{len(pairs)} L/R pairs; {self.linked_trajectories_df['global_track_id'].nunique() if not self.linked_trajectories_df.empty else 0} "
+            f"linked tracks; {self.unlinked_trajectories_df['global_track_id'].nunique() if not self.unlinked_trajectories_df.empty else 0} unlinked tracks.")
+        self.clear_fits()
+        self.refresh_all_plots()
+
+    def get_filtered_summary_df(self, apply_field_filter=True, apply_channel_filter=True, apply_coloc_filter=True):
         """Filters trajectory summary DataFrame based on Channel, Min SNR, Start/End Frame, Loc Precision, Spot Precision, Radial Distance, Negative D, Intensity (per channel), and optionally Field filters."""
         if self.diffusion_summary_df.empty:
             return pd.DataFrame()
@@ -4281,8 +4442,15 @@ class ResultsViewerTab(QWidget):
         if apply_field_filter:
             df = self.filter_df_by_field(df)
 
+        if apply_coloc_filter and self._coloc_ready:
+            population = self.combo_coloc_population.currentIndex()
+            if population == 1:
+                ids = self.linked_trajectories_df.get('global_track_id', pd.Series(dtype=str))
+                df = df[df['global_track_id'].isin(ids)]
+            elif population == 2:
+                ids = self.unlinked_trajectories_df.get('global_track_id', pd.Series(dtype=str))
+                df = df[df['global_track_id'].isin(ids)]
         return df
-
     # ================= PLOTTING LOGIC =================
 
     def _render_tab_widget(self, tab_widget, summary_df=None):
@@ -5435,6 +5603,9 @@ class ResultsViewerTab(QWidget):
                     == selected_sample
                 ]
 
+            if self._coloc_ready and self.combo_coloc_population.currentIndex() != 0:
+                allowed_ids = set(summary_df['global_track_id']) if not summary_df.empty else set()
+                spots_df = spots_df[spots_df['global_track_id'].isin(allowed_ids)]
             # Apply whole-trajectory frame bounds
             min_start = self.spin_start_frame.value()
             max_end = self.spin_end_frame.value()
