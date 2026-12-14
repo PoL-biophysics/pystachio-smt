@@ -105,16 +105,17 @@ def save_config_file(config_dict: dict, file_path: str, raw_lines: list = None, 
     Ensures 'task_directive' (e.g., 'preprocess' or 'track,postprocess') is placed on Line 1.
     """
     written_keys = set()
-    out_lines = [f"{task_directive}\n"]  # Dynamic task directive on Line 1
-
+    out_lines = [f"{task_directive}\n"]
     known_tasks = {"preprocess", "track", "postprocess", "fovs", "track,postprocess", "postprocess,track"}
 
     if raw_lines:
         for line in raw_lines:
             raw_line_stripped = line.strip()
 
-            # Skip existing standalone task directive lines in body
-            if raw_line_stripped.lower() in known_tasks or (raw_line_stripped and not raw_line_stripped.startswith('#') and '=' not in raw_line_stripped):
+            if raw_line_stripped.lower() in known_tasks:
+                continue
+
+            if raw_line_stripped and not raw_line_stripped.startswith('#') and '=' not in raw_line_stripped:
                 continue
 
             if raw_line_stripped and not raw_line_stripped.startswith('#') and '=' in line:
@@ -129,11 +130,13 @@ def save_config_file(config_dict: dict, file_path: str, raw_lines: list = None, 
                 clean_key = key_str.strip().lower().replace(' ', '_')
 
                 if clean_key in config_dict:
-                    new_val = str(config_dict[clean_key]).strip()
-                    orig_val = str(original_dict.get(clean_key, val_str.strip())).strip() if original_dict else val_str.strip()
+                    new_val = config_dict[clean_key]
                     written_keys.add(clean_key)
-                    if new_val == "":
+
+                    if new_val is None:
                         continue
+
+                    new_val = str(new_val).strip()
                     orig_val = str(original_dict.get(clean_key, val_str.strip())).strip() if original_dict else val_str.strip()
 
                     if orig_val == new_val:
@@ -145,12 +148,14 @@ def save_config_file(config_dict: dict, file_path: str, raw_lines: list = None, 
             else:
                 out_lines.append(line.rstrip('\r\n') + '\n')
 
-        # Append any newly added parameters
-        unwritten = [k for k in config_dict if k not in written_keys and config_dict[k] is not None]
-        if unwritten:
+    unwritten = [k for k in config_dict if k not in written_keys and config_dict[k] is not None]
+
+    if unwritten:
+        if raw_lines:
             out_lines.append("\n# --- NEW ADDED PARAMETERS ---\n")
-            for k in unwritten:
-                out_lines.append(f"{k}={config_dict[k]}\n")
+        for k in unwritten:
+            out_lines.append(f"{k}={str(config_dict[k]).strip()}\n")
 
     with open(file_path, "w", encoding="utf-8") as f:
+
         f.writelines(out_lines)

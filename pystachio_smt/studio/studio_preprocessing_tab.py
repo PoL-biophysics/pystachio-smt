@@ -1316,9 +1316,13 @@ class PreprocessingTab(QWidget):
             PreprocessingTab._selected_config_by_root[os.path.realpath(self.root_dir)] = filepath
         self.txt_config_file.setText(filepath)
         self.txt_seg_param_file.clear()
+        self.txt_video_path.clear()
+        self.txt_bf_path.clear()
+        self.txt_pipeline_prefix.clear()
+        self.txt_pipeline_bf_prefix.clear()
         if not self.txt_pipeline_master_config.text().strip():
             self.txt_pipeline_master_config.setText(filepath)
-        
+
         def resolve_path(p):
             p = p.strip("'\"")
             return p if os.path.isabs(p) else os.path.normpath(os.path.join(self.config_dir, p))
@@ -1329,7 +1333,7 @@ class PreprocessingTab(QWidget):
         try:
             with open(filepath, 'r', encoding='utf-8-sig', errors='ignore') as f:
                 self.raw_config_lines = f.readlines()
-            
+
             self.original_config_dict = {}
 
             for line in self.raw_config_lines:
@@ -1347,9 +1351,9 @@ class PreprocessingTab(QWidget):
                     m = re.search(r"[-+]?\d*\.\d+|\d+", val)
                     if m: self.spin_frame_time.setValue(float(m.group()))
                 elif key in ['num_channels', 'channels']:
-                    m = re.search(r"\d+", val)
-                    if m and self.combo_num_channels.findText(m.group()) != -1:
-                        self.combo_num_channels.setCurrentText(m.group())
+                    ch = val.strip("'\"")
+                    if self.combo_num_channels.findText(ch) != -1:
+                        self.combo_num_channels.setCurrentText(ch)
                 elif key in ['channel', 'use_channel']:
                     ch = val.strip("'\"").upper()
                     if self.combo_use_channel.findText(ch) != -1:
@@ -1370,18 +1374,22 @@ class PreprocessingTab(QWidget):
                 elif key == 'frame_avg':
                     m = re.search(r"\d+", val)
                     if m: self.spin_frame_avg.setValue(int(m.group()))
-                elif key in ['video_path', 'video_prefix']:
+
+                elif key == 'video_path':
                     clean_val = val.strip("'\"")
-                    self.txt_pipeline_prefix.setText(clean_val)
-                    res_p = resolve_path(val)
-                    if os.path.exists(res_p):
+                    res_p = resolve_path(val) if clean_val else ''
+                    if res_p and os.path.isfile(res_p):
                         self.txt_video_path.setText(res_p)
-                elif key in ['bf_path', 'bf_prefix']:
+                elif key == 'video_prefix':
+                    self.txt_pipeline_prefix.setText(val.strip("'\""))
+                elif key == 'bf_path':
                     clean_val = val.strip("'\"")
-                    self.txt_pipeline_bf_prefix.setText(clean_val)
-                    res_p = resolve_path(val)
-                    if os.path.exists(res_p):
+                    res_p = resolve_path(val) if clean_val else ''
+                    if res_p and os.path.isfile(res_p):
                         self.txt_bf_path.setText(res_p)
+                elif key == 'bf_prefix':
+                    self.txt_pipeline_bf_prefix.setText(val.strip("'\""))
+
                 elif key in ['roi_file', 'roi']:
                     self.txt_roi_file.setText(resolve_path(val))
                 elif key in ['bead_path', 'beads']:
@@ -1394,10 +1402,11 @@ class PreprocessingTab(QWidget):
                         if idx != -1:
                             self.combo_bead_mode.setCurrentIndex(idx)
                 elif key == 'manual_registration':
-                    idx = self.combo_bead_mode.findData("manual" if to_bool(val) else "auto")
-                    if idx != -1:
-                        self.combo_bead_mode.setCurrentIndex(idx)
-                elif key in ['manual_pairs', 'num_pairs']:
+                    if to_bool(val):
+                        idx = self.combo_bead_mode.findData("manual")
+                        if idx != -1:
+                            self.combo_bead_mode.setCurrentIndex(idx)
+                elif key == 'manual_pairs':
                     m = re.search(r"\d+", val)
                     if m: self.spin_num_pairs.setValue(int(m.group()))
                 elif key == 'mask_type':
@@ -1418,17 +1427,24 @@ class PreprocessingTab(QWidget):
                     res_p = resolve_path(val)
                     self.txt_seg_param_file.setText(res_p)
                     self.load_seg_param_file(res_p)
-                elif key in ['model_params', 'threshold_param', 'threshold']:
-                    if key == 'model_params' and val.strip("'\"").lower().endswith('.dat'):
+
+                elif key == 'model_params':
+                    clean_val = val.strip("'\"")
+                    if clean_val.lower().endswith(('.dat', '.txt')):
                         res_p = resolve_path(val)
                         self.txt_seg_param_file.setText(res_p)
                         if os.path.isfile(res_p):
                             self.load_seg_param_file(res_p)
                         else:
                             self.log(f"WARNING: UNet parameter file not found: '{res_p}'")
-                    else:
-                        m = re.search(r"[-+]?\d*\.\d+|\d+", val)
-                        if m: self.spin_model_param.setValue(float(m.group()))
+                    elif clean_val:
+                        m = re.fullmatch(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)", clean_val)
+                        if m and 'threshold_param' not in self.original_config_dict and 'threshold' not in self.original_config_dict:
+                            self.spin_model_param.setValue(float(clean_val))
+                elif key in ['threshold_param', 'threshold']:
+                    m = re.search(r"[-+]?\d*\.\d+|\d+", val)
+                    if m: self.spin_model_param.setValue(float(m.group()))
+
                 elif key == 'dilations':
                     m = re.search(r"[-+]?\d+", val)
                     if m: self.spin_dilations.setValue(int(m.group()))
@@ -1464,24 +1480,38 @@ class PreprocessingTab(QWidget):
         except Exception as e:
             self.log(f"Error parsing config file '{filepath}': {e}")
 
+        video_cfg = self.original_config_dict.get('video_path', '').strip("'\"")
+        bf_cfg = self.original_config_dict.get('bf_path', '').strip("'\"")
+        if 'video_prefix' not in self.original_config_dict and video_cfg and not self.txt_video_path.text().strip():
+            self.txt_pipeline_prefix.setText(video_cfg)
+        if 'bf_prefix' not in self.original_config_dict and bf_cfg and not self.txt_bf_path.text().strip():
+            self.txt_pipeline_bf_prefix.setText(bf_cfg)
+
         param_path = self.txt_seg_param_file.text().strip()
         if param_path and os.path.isfile(param_path):
             self.load_seg_param_file(param_path)
+        explicit_threshold = self.original_config_dict.get('threshold_param', self.original_config_dict.get('threshold', '')).strip("'\"")
+        if explicit_threshold:
+            m = re.search(r"[-+]?\d*\.\d+|\d+", explicit_threshold)
+            if m: self.spin_model_param.setValue(float(m.group()))
         self.load_and_render_results(self.txt_save_dir.text())
 
     def collect_config_dict(self):
         """Collects current UI parameter values mapped to standard config keys."""
-        video_prefix = self.txt_pipeline_prefix.text().strip() or self.txt_video_path.text().strip()
-        bf_prefix = self.txt_pipeline_bf_prefix.text().strip() or self.txt_bf_path.text().strip()
-
+        video_prefix = self.txt_pipeline_prefix.text().strip()
+        bf_prefix = self.txt_pipeline_bf_prefix.text().strip()
+        video_path = self.txt_video_path.text().strip()
+        bf_path = self.txt_bf_path.text().strip()
+        param_file = self.txt_seg_param_file.text().strip()
         return {
             'pixel_size': str(self.spin_pixel_size.value()),
             'frame_time': str(self.spin_frame_time.value()),
             'alex': 'True' if self.chk_alex.isChecked() else 'False',
             'num_frames': str(self.spin_num_frames.value()),
             'frame_avg': str(self.spin_frame_avg.value()),
-            'video_path': video_prefix,
-            'bf_path': bf_prefix,
+            'video_path': video_path or video_prefix,
+            'video_prefix': video_prefix,
+            'bf_path': bf_path,
             'bf_prefix': bf_prefix,
             'channel': self.combo_use_channel.currentText(),
             'start_channel': self.combo_start_channel.currentText(),
@@ -1496,7 +1526,8 @@ class PreprocessingTab(QWidget):
             'manual_pairs': str(self.spin_num_pairs.value()),
             'model_type': self.combo_model_type.currentText(),
             'model': self.txt_model_path.text().strip(),
-            'model_params': self.txt_seg_param_file.text().strip() or str(self.spin_model_param.value()),
+            'model_params': param_file,
+            'threshold_param': str(self.spin_model_param.value()),
             'dilations': str(self.spin_dilations.value()),
             'delta_length': str(self.spin_delta_length.value()),
             'delta_width': str(self.spin_delta_width.value()),
@@ -1515,31 +1546,54 @@ class PreprocessingTab(QWidget):
         fname, _ = QFileDialog.getSaveFileName(self, "Save Configuration File", default_path, "Config Files (*config*.txt *.txt *.cfg);;All Files (*)")
         if not fname:
             return
-
         config_dict = self.collect_config_dict()
-
         try:
+            raw_lines = self.raw_config_lines
+            original_dict = self.original_config_dict
+
+            if os.path.isfile(fname):
+                current_config = self.txt_config_file.text().strip()
+                if not current_config or os.path.normcase(os.path.abspath(fname)) != os.path.normcase(os.path.abspath(current_config)):
+                    with open(fname, "r", encoding="utf-8-sig", errors="ignore") as f:
+                        raw_lines = f.readlines()
+                    original_dict = {}
+                    for line in raw_lines:
+                        clean_line = line.split('#')[0].strip()
+                        if '=' in clean_line:
+                            key, val = clean_line.split('=', 1)
+                            original_dict[key.strip().lower().replace(' ', '_')] = val.strip()
+
             if save_config_file is not None:
                 save_config_file(
                     config_dict,
                     fname,
-                    raw_lines=self.raw_config_lines,
-                    original_dict=self.original_config_dict,
+                    raw_lines=raw_lines,
+                    original_dict=original_dict,
                     task_directive="preprocess"
                 )
             else:
-                # Fallback inline writer
                 with open(fname, "w", encoding="utf-8") as f:
                     f.write("preprocess\n")
                     for k, v in config_dict.items():
-                        f.write(f"{k}={v}\n")
+                        if v is not None:
+                            f.write(f"{k}={v}\n")
+
+            with open(fname, "r", encoding="utf-8-sig", errors="ignore") as f:
+                self.raw_config_lines = f.readlines()
+
+            self.original_config_dict = {}
+            for line in self.raw_config_lines:
+                clean_line = line.split('#')[0].strip()
+                if '=' in clean_line:
+                    key, val = clean_line.split('=', 1)
+                    self.original_config_dict[key.strip().lower().replace(' ', '_')] = val.strip()
 
             self.txt_config_file.setText(fname)
             self.log(f"Successfully saved configuration parameters to: '{fname}'")
             QMessageBox.information(self, "Config Saved", f"Configuration successfully saved to:\n{fname}")
         except Exception as e:
             self.log(f"Error saving config file '{fname}': {e}\n{traceback.format_exc()}")
-            QMessageBox.critical(self, "Save Error", f"Failed to save configuration file:\n{e}")
+
 
     def run_pipeline_subprocess(self):
         """Triggers run_pipeline.py as an un-buffered subprocess using UI settings."""

@@ -428,6 +428,40 @@ def get_bf_index(i: int, video_prefix: str, bf_prefix: str | None, step: int = 2
 
     return i
 
+def indexed_files(prefix: str, index: int) -> list[Path]:
+    """Find TIFFs only beneath the configured indexed prefix, never another dataset."""
+    if not prefix:
+        return []
+    pref = prefix.strip().strip("'\"").replace('\\', '/')
+    patterns = [f"{pref}{index}{tail}" for tail in (
+        '.tif', '.tiff', '_*.tif', '_*.tiff', '*.tif', '*.tiff',
+        '/*.tif', '/*.tiff', '_*/*.tif', '_*/*.tiff', '*/ *.tif')]
+    patterns[-1] = f"{pref}{index}*/*.tif"
+    patterns.append(f"{pref}{index}*/*.tiff")
+    leaf = pref.rsplit('/', 1)[-1]
+    token = re.compile(rf"{''.join('.*' if c == '*' else '.' if c == '?' else re.escape(c) for c in leaf)}{index}(?:[^0-9]|$)")
+    matches = []
+    for pat in patterns:
+        for name in safe_glob(pat):
+            file = Path(name)
+            if (file.is_file() and file.suffix.lower() in ('.tif', '.tiff')
+                    and not any(part == 'results' or part.endswith('_results') for part in file.parts)
+                    and token.search(str(file).replace('\\', '/'))):
+                matches.append(file)
+    return sorted(set(matches))
+
+
+def selected_dataset_dirs(prefix: str) -> list[Path]:
+    """Dataset directories implied by an indexed prefix (including wildcard parents)."""
+    if not prefix:
+        return []
+    pref = prefix.strip().strip("'\"").replace('\\', '/')
+    parent = pref.rsplit('/', 1)[0] if '/' in pref else '.'
+    if any(ch in parent for ch in '*?['):
+        return sorted({Path(x) for x in safe_glob(parent) if Path(x).is_dir()})
+    path = Path(parent)
+    return [path] if path.is_dir() else []
+
 def find_pair_files(
     root_dir: Path,
     i: int,
@@ -437,107 +471,26 @@ def find_pair_files(
     verbose: bool = True,
     step: int = 2
 ) -> tuple[Path | None, Path | None]:
-    """Locates FL (index i) and BF (index i-1 or static bf_path) files across flat and nested directories with strict index boundaries."""
+    """Match indexed FL/BF within configured prefixes; retain explicit static BF mode."""
     bf_num = get_bf_index(i, video_prefix, bf_prefix, step)
-    effective_bf_prefix = bf_prefix if (bf_prefix and bf_prefix.strip()) else video_prefix
-
-    def glob_to_regex(fragment: str) -> str:
-        out = []
-        for ch in fragment:
-            if ch == '*':
-                out.append('.*')
-            elif ch == '?':
-                out.append('.')
-            else:
-                out.append(re.escape(ch))
-        return ''.join(out)
-
-    def make_index_regex(pref: str, idx: int) -> re.Pattern:
-        leaf = pref.replace('\\', '/').split('/')[-1]
-        if leaf:
-            return re.compile(rf"(?:{glob_to_regex(leaf)}|ffield_){idx}(?:[^0-9]|$)")
-        return re.compile(rf"(?:^|[^0-9]){idx}(?:[^0-9]|$)")
-
-    def execute_glob(pref: str, idx: int) -> Path | None:
-        if not pref:
-            return None
-        pref_clean = pref.replace('\\', '/')
-        idx_re = make_index_regex(pref_clean, idx)
-        patterns = [
-            f"{pref_clean}{idx}.tif",
-            f"{pref_clean}{idx}.tiff",
-            f"{pref_clean}{idx}_*.tif",
-            f"{pref_clean}{idx}_*.tiff",
-            f"{pref_clean}{idx}/*.tif",
-            f"{pref_clean}{idx}/*.tiff",
-            f"{pref_clean}{idx}_*/*.tif",
-            f"{pref_clean}{idx}_*/*.tiff",
-            f"{pref_clean}{idx}*/*.tif",
-            f"{pref_clean}{idx}*/*.tiff",
-        ]
-        for pat in patterns:
-            matches = safe_glob(pat)
-            valid = [
-                Path(m) for m in matches
-                if Path(m).is_file()
-                and not any(part == "results" or part.endswith("_results") for part in Path(m).parts)
-                and Path(m).suffix.lower() in ['.tif', '.tiff']
-                and idx_re.search(str(Path(m)).replace('\\', '/'))
-            ]
-            if valid:
-                found = sorted(valid)[0]
-                if verbose:
-                    print(f"[DEBUG FILE MATCH] Pattern '{pat}' -> Found: {found}", flush=True)
-                return found
-        return None
-
-    if verbose:
-        print(f"[DEBUG PAIR SEARCH] --- Index {i} ---", flush=True)
-        print(f"[DEBUG PAIR SEARCH] FL Prefix: '{video_prefix}' (Target Index: {i})", flush=True)
-    fl_file = execute_glob(video_prefix, i)
-
-    if verbose:
-        print(f"[DEBUG PAIR SEARCH] BF Prefix: '{effective_bf_prefix}' (Target Index: {bf_num})", flush=True)
-    bf_file = execute_glob(effective_bf_prefix, bf_num)
-
-    # Fallback search with strict non-digit boundary after the index
-    if not fl_file or not bf_file:
-        fl_re = make_index_regex(video_prefix, i)
-        bf_re = make_index_regex(effective_bf_prefix, bf_num)
-
-        for p in sorted(root_dir.rglob("*.tif*")):
-            if not p.is_file() or p.suffix.lower() not in ['.tif', '.tiff']:
-                continue
-            if any(part == "results" or part.endswith("_results") for part in p.parts):
-                continue
-            p_str = str(p).replace('\\', '/')
-
-            if not fl_file and fl_re.search(p_str):
-                fl_file = p
-                if verbose:
-                    print(f"[DEBUG FILE MATCH] RGLOB Fallback FL -> Found: {fl_file}", flush=True)
-            elif not bf_file and bf_re.search(p_str):
-                bf_file = p
-                if verbose:
-                    print(f"[DEBUG FILE MATCH] RGLOB Fallback BF -> Found: {bf_file}", flush=True)
-
-            if fl_file and bf_file:
-                break
-
-    # Fallback to a single static brightfield file if specified in config (e.g. ./data/brightfield.tif)
-    if not bf_file and static_bf_path and static_bf_path.is_file():
+    effective_bf_prefix = bf_prefix.strip() if bf_prefix and bf_prefix.strip() else video_prefix
+    fl_matches = indexed_files(video_prefix, i)
+    bf_matches = indexed_files(effective_bf_prefix, bf_num)
+    fl_file = fl_matches[0] if fl_matches else None
+    bf_file = bf_matches[0] if bf_matches else None
+    if len(fl_matches) > 1:
+        print(f"WARNING: Multiple FL files for index {i}; using {fl_file}", flush=True)
+    if len(bf_matches) > 1:
+        print(f"WARNING: Multiple BF files for index {bf_num}; using {bf_file}", flush=True)
+    # A deliberately static BF is supported only when no indexed BF prefix was provided.
+    if not bf_file and not bf_prefix and static_bf_path and static_bf_path.is_file():
         bf_file = static_bf_path
         if verbose:
             print(f"[DEBUG FILE MATCH] Using static BF file -> {bf_file}", flush=True)
-
     if verbose:
-        if not fl_file:
-            print(f"[DEBUG PAIR SEARCH] WARNING: FL File missing for index {i}", flush=True)
-        if not bf_file:
-            print(f"[DEBUG PAIR SEARCH] WARNING: BF File missing for index {bf_num} (Pair Index {i})", flush=True)
-
+        print(f"[DEBUG PAIR SEARCH] FL {i}: {fl_file or '<MISSING>'}", flush=True)
+        print(f"[DEBUG PAIR SEARCH] BF {bf_num}: {bf_file or '<MISSING>'}", flush=True)
     return fl_file, bf_file
-
 
 def discover_and_print_pairs(
     root_dir: Path,
@@ -599,47 +552,24 @@ def discover_and_print_pairs(
 
 
 def detect_max_pair(root_dir: Path, video_prefix: str) -> int:
-    """Scans current and nested subdirectories for the highest pair index matching video_prefix."""
-    max_idx = 0
+    """Detect highest index only within the configured prefix's dataset."""
     if not video_prefix:
-        return max_idx
-
-    def _glob_to_re(fragment: str) -> str:
-        return ''.join('.*' if c == '*' else ('.' if c == '?' else re.escape(c)) for c in fragment)
-
-    pref_clean = video_prefix.replace('\\', '/')
-    leaf_prefix = pref_clean.split('/')[-1]
-    if leaf_prefix:
-        idx_re = re.compile(rf"(?:{_glob_to_re(leaf_prefix)}|ffield_)(\d+)(?:[^0-9]|$)")
-    else:
-        idx_re = re.compile(r"(?:^|[^0-9])(\d+)(?:[^0-9]|$)")
-
-    matches = safe_glob(f"{pref_clean}*")
-    if not matches:
-        matches = [str(p) for p in root_dir.rglob("*.tif*") if "results" not in p.parts]
-
-    for m in matches:
-        p = Path(m)
-        if any(part == "results" or part.endswith("_results") for part in p.parts):
-            continue
-        match = idx_re.search(str(p).replace('\\', '/'))
-        if match:
-            max_idx = max(max_idx, int(match.group(1)))
-
-    if max_idx == 0:
-        for folder in root_dir.rglob("*"):
-            if folder.is_dir() and "field" in folder.name.lower():
-                m = re.search(r'(\d+)(?:[^0-9]|$)', folder.name)
-                if m:
-                    max_idx = max(max_idx, int(m.group(1)))
-
+        return 0
+    pref = video_prefix.strip().strip("'\"").replace('\\', '/')
+    leaf = pref.rsplit('/', 1)[-1]
+    leaf_re = ''.join('.*' if c == '*' else '.' if c == '?' else re.escape(c) for c in leaf)
+    idx_re = re.compile(rf"{leaf_re}(\d+)(?:[^0-9]|$)")
+    max_idx = 0
+    for directory in selected_dataset_dirs(video_prefix):
+        for candidate in directory.glob('*'):
+            if candidate.is_dir() and (candidate.name == 'results' or candidate.name.endswith('_results')):
+                continue
+            match = idx_re.search(candidate.name)
+            if match:
+                max_idx = max(max_idx, int(match.group(1)))
     print(f"[DEBUG MAX INDEX] Auto-detected highest pair index: {max_idx}", flush=True)
     return max_idx
 
-
-# ==============================================================================
-# PIPELINE STAGES
-# ==============================================================================
 def step_1_preprocessing(
     config_path: Path,
     video_prefix: str,
@@ -682,7 +612,7 @@ def step_1_preprocessing(
     raw_bf_cfg = config_params.get("bf_path", "").strip()
     if raw_bf_cfg:
         cand_bf = Path(raw_bf_cfg) if Path(raw_bf_cfg).is_absolute() else normalize_path(config_dir / raw_bf_cfg)
-        if cand_bf.is_file():
+        if cand_bf.is_file() and not bf_prefix and not re.search(r"(?:field[_-]?|FL[_-]?|BF[_-]?)\d+(?:[^0-9]|$)", cand_bf.name, re.I):
             static_bf_path = cand_bf
 
     # Build resolved path overrides for path-like settings
@@ -709,6 +639,15 @@ def step_1_preprocessing(
     raw_model_params = config_params.get("model_params", "").strip().strip("'\"")
 
     if raw_model_params:
+        try:
+            legacy_threshold = float(raw_model_params)
+        except ValueError:
+            legacy_threshold = None
+        if legacy_threshold is not None:
+            if not config_params.get("threshold_param", "").strip():
+                base_overrides["threshold_param"] = str(legacy_threshold)
+            raw_model_params = ""
+    if raw_model_params:
         model_params_path = Path(raw_model_params)
         if not model_params_path.is_absolute():
             model_params_path = normalize_path(config_dir / model_params_path)
@@ -716,7 +655,7 @@ def step_1_preprocessing(
         base_overrides["model_params"] = str(model_params_path)
         print(f"[Pipeline Setup] UNet parameter file: {model_params_path}", flush=True)
     
-    base_overrides["threshold_param"] = config_params.get("threshold_param", "0.5")
+    base_overrides["threshold_param"] = config_params.get("threshold_param", "").strip() or base_overrides.get("threshold_param", "0.5")
 
     if precomputed_pairs is not None:
         pairs_to_run = precomputed_pairs
@@ -798,7 +737,7 @@ def step_1_preprocessing(
         # Only pass model arguments when values are provided.
         for key in ("model_type", "model", "model_params"):
             value = str(merged.get(key, "")).strip()
-            if value:
+            if value and not (key == "model_params" and not raw_model_params):
                 cli_args.extend([f"--{key}", value])
 
         print(f"[RUN PIPELINE] Running preprocess with args: {' '.join(cli_args)}", flush=True)
@@ -812,62 +751,23 @@ def step_1_preprocessing(
 
 
 def find_raw_tracking_files(root_dir: Path, video_prefix: str, target_indices: list[int]) -> list[Path]:
-    """
-    Locates raw .tif/.tiff videos matching video_prefix across target_indices (or directly via glob
-    if video_prefix contains wildcards and no indexed matches exist), excluding results folders.
-    """
-    found_files: list[Path] = []
-    seen: set[str] = set()
-    pref_clean = video_prefix.replace("\\", "/").strip()
-    leaf_prefix = Path(pref_clean).name
-
-    def _add_if_valid(candidate: Path):
-        if not candidate.is_file():
-            return
-        if candidate.suffix.lower() not in [".tif", ".tiff"]:
-            return
-        if any(part == "results" or part.endswith("_results") for part in candidate.parts):
-            return
-        norm_key = os.path.normcase(str(normalize_path(candidate)))
-        if norm_key not in seen:
-            seen.add(norm_key)
-            found_files.append(normalize_path(candidate))
-
-    # 1. Search by index across target_indices
+    """Locate only raw videos matching the selected dataset and requested indices."""
+    found = []
+    seen = set()
     for idx in target_indices:
-        patterns = [
-            f"{pref_clean}{idx}.tif",
-            f"{pref_clean}{idx}.tiff",
-            f"{pref_clean}{idx}_*.tif",
-            f"{pref_clean}{idx}_*.tiff",
-            f"{pref_clean}{idx}/*.tif",
-            f"{pref_clean}{idx}/*.tiff",
-            f"{pref_clean}{idx}*/*.tif",
-            f"{pref_clean}{idx}*/*.tiff",
-        ]
-        matched_for_idx = False
-        for pat in patterns:
-            for m in safe_glob(pat):
-                p = Path(m)
-                if re.search(rf"{re.escape(leaf_prefix)}{idx}(?:[^0-9]|$)", str(p).replace("\\", "/")):
-                    _add_if_valid(p)
-                    matched_for_idx = True
-
-        if not matched_for_idx:
-            idx_regex = re.compile(rf"{re.escape(leaf_prefix)}{idx}(?:[^0-9]|$)")
-            for p in sorted(root_dir.rglob("*.tif*")):
-                if p.suffix.lower() in [".tif", ".tiff"] and idx_regex.search(str(p).replace("\\", "/")):
-                    _add_if_valid(p)
-
-    # 2. Fallback for non-indexed wildcard patterns (e.g., 'data/*_cropped.tif' or 'cell_*.tif')
-    if not found_files:
-        glob_patterns = [pref_clean] if any(c in pref_clean for c in ["*", "?"]) else [f"{pref_clean}*.tif", f"{pref_clean}*.tiff"]
-        for pat in glob_patterns:
-            for m in sorted(safe_glob(pat)):
-                _add_if_valid(Path(m))
-
-    return found_files
-
+        for file in indexed_files(video_prefix, idx):
+            key = os.path.normcase(str(normalize_path(file)))
+            if key not in seen:
+                seen.add(key)
+                found.append(normalize_path(file))
+    # Retain legacy wildcard patterns that directly select non-indexed TIFF files.
+    if not found and any(c in video_prefix for c in '*?'):
+        for file_name in sorted(safe_glob(video_prefix)):
+            file = Path(file_name)
+            if file.is_file() and file.suffix.lower() in ('.tif', '.tiff'):
+                if not any(part == 'results' or part.endswith('_results') for part in file.parts):
+                    found.append(normalize_path(file))
+    return found
 
 def step_2_tracking(
     tracking_config_path: Path,
@@ -911,7 +811,8 @@ def step_2_tracking(
         print(f"  * Right Channel Config: {right_config_path.name}", flush=True)
     print(f"  * Total Channels to Process: {num_channels}\n", flush=True)
 
-    all_results_dirs = sorted([normalize_path(p) for p in Path(".").rglob("results") if p.is_dir()])
+    all_results_dirs = sorted({normalize_path(p) for base in selected_dataset_dirs(video_prefix)
+                               for p in base.rglob("results") if p.is_dir()})
     target_indices = sorted(range(start, end + 1, step))
     leaf_prefix = Path(video_prefix.replace("\\", "/")).name
     results_dirs = []
@@ -930,6 +831,10 @@ def step_2_tracking(
             ):
                 results_dirs.append(rdir)
                 break
+
+    valid_fl_parents = {normalize_path(p.parent) for idx in target_indices
+                        for p in indexed_files(video_prefix, idx)}
+    results_dirs = [p for p in results_dirs if p.parent in valid_fl_parents]
 
     # Check whether preprocessed channel files actually exist in the matched results directories
     has_preprocessed_channels = any(
@@ -1171,18 +1076,19 @@ def main():
     else:
         print("Plotting Mode: Headless mode (MPLBACKEND=Agg)", flush=True)
 
-    video_prefix = args.video_prefix.strip() if args.video_prefix else config_params.get("video_path", "").strip()
+    video_prefix = (args.video_prefix.strip() if args.video_prefix else
+                    (config_params.get("video_prefix", "").strip() or config_params.get("video_path", "").strip()))
     if not video_prefix:
         sys.exit("ERROR: 'video_prefix' / 'video_path' is missing or empty in config and command-line options.")
 
-    bf_prefix = (
-        args.bf_prefix.strip()
-        if args.bf_prefix
-        else config_params.get(
-            "bf_prefix",
-            config_params.get("bf_path", "")
-        ).strip())
-    
+    bf_prefix = (args.bf_prefix.strip() if args.bf_prefix else
+                 config_params.get("bf_prefix", "").strip())
+    # Legacy configurations used bf_path as an indexed prefix. Do not mistake a TIFF for one.
+    if not bf_prefix:
+        legacy_bf = config_params.get("bf_path", "").strip()
+        if legacy_bf and not legacy_bf.lower().endswith(('.tif', '.tiff')):
+            bf_prefix = legacy_bf
+
     root_dir = Path(".")
 
     # Auto-detect maximum pair index across dataset using safe_glob
