@@ -426,6 +426,7 @@ class ImageProcessor:
             x1 = max(0, min(x1, half_width))
             x2 = max(0, min(x2, half_width))
             
+            print("Roi:",[y1, y2, x1, x2])
             return [y1, y2, x1, x2]
         except Exception as e:
             print(f"Error reading ROI file: {e}", flush=True)
@@ -1837,7 +1838,7 @@ class AnalysisPipeline:
             print(f"[AnalysisPipeline] Loading Brightfield image from: '{norm_bf_path}'", flush=True)
             bf_img = img_as_float64(io.imread(norm_bf_path))
             bf_sum = np.sum(bf_img, axis=0) if bf_img.ndim == 3 else bf_img
-            
+            print(f"[DEBUG BF] Raw BF shape: {bf_img.shape}", flush=True)
             bf_height, bf_width = bf_sum.shape[0], bf_sum.shape[1]
             is_split_view = (int(getattr(self.args, 'num_channels', 1)) == 2) or (bf_width >= bf_height * 1.2 and bf_width >= 500)
             bf_width_split = bf_width // 2 if is_split_view else bf_width
