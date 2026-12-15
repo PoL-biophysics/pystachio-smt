@@ -42,6 +42,14 @@ from urllib.parse import urlparse
 # Strict 4-connectivity structuring element for scipy.ndimage operations
 CONNECTIVITY_4_STRUCT = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int)
 
+def debug_tiff_axes(path):
+    with tifffile.TiffFile(path) as tif:
+        print(f"[DEBUG TIFF] File: {path}", flush=True)
+        print(f"[DEBUG TIFF] Shape: {tif.series[0].shape}", flush=True)
+        print(f"[DEBUG TIFF] Axes: {tif.series[0].axes}", flush=True)
+        print(f"[DEBUG TIFF] Pages: {len(tif.pages)}", flush=True)
+        print(f"[DEBUG TIFF] OME metadata: {tif.ome_metadata is not None}", flush=True)
+
 def load_unet_params_file(filepath):
     """
     Read UNet segmentation parameters from a .dat file.
@@ -610,7 +618,8 @@ class ImageProcessor:
 class VideoProcessor:
     @staticmethod
     def process_video(video_path, start_frame, end_frame, roi_channel, roi_file, save_dir, num_channels, channel, ALEX, start_channel="L"):
-        frames = io.imread(video_path)
+        frames = tifffile.imread(video_path)
+        debug_tiff_axes(video_path)
         if frames.ndim == 2:
             frames = np.expand_dims(frames, axis=0)
         frames = frames[start_frame:end_frame]
@@ -1827,6 +1836,7 @@ class AnalysisPipeline:
     def process_brightfield(self, raw_shape, sr, tmats):
         bf_sum, bf_cropped, bf_R_cropped = None, None, None
         if self.bf_path:
+            debug_tiff_axes(self.bf_path)
             norm_bf_path = os.path.normpath(os.path.abspath(self.bf_path))
             if not os.path.exists(norm_bf_path) and os.name == "nt" and not norm_bf_path.startswith("\\\\?\\"):
                 ext_bf_path = "\\\\?\\" + norm_bf_path
@@ -1836,7 +1846,7 @@ class AnalysisPipeline:
                 print(f"[AnalysisPipeline] WARNING: Brightfield path does not exist: '{norm_bf_path}' (raw: '{self.bf_path}')", flush=True)
                 return bf_sum, bf_cropped, bf_R_cropped
             print(f"[AnalysisPipeline] Loading Brightfield image from: '{norm_bf_path}'", flush=True)
-            bf_img = img_as_float64(io.imread(norm_bf_path))
+            bf_img = img_as_float64(tifffile.imread(norm_bf_path))
             bf_sum = np.sum(bf_img, axis=0) if bf_img.ndim == 3 else bf_img
             print(f"[DEBUG BF] Raw BF shape: {bf_img.shape}", flush=True)
             bf_height, bf_width = bf_sum.shape[0], bf_sum.shape[1]
