@@ -37,13 +37,13 @@ try:
     import postprocessing
     import trajectories
     import tracking
+    from studio.studio_preprocessing_tab import PreprocessingTab
     from studio.studio_helpers import *
     from studio.studio_tracking_tab import *
     from studio.studio_smFRET_tab import *
     from studio.studio_clickmode_tab import *
     from studio.studio_astigmatism_tab import *
     from studio.studio_results_viewer_tab import *
-    from studio.studio_preprocessing_tab import PreprocessingTab
     from studio.studio_fov_tab import FieldsOfViewTab
     
     MODULES_LOADED = True

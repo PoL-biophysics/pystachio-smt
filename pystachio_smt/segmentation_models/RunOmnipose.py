@@ -19,6 +19,7 @@ import omnipose
 import skimage.io
 import matplotlib.pyplot as plt
 import torch
+from matplotlib.figure import Figure
 
 def main(img_obj, modeldir,save_dir):
     import torch.nn as nn
@@ -119,7 +120,7 @@ def main(img_obj, modeldir,save_dir):
     print(f"Final Mask shape: {maski.shape}")
     print(f"Final Flow shape: {flowi.shape}")
 
-    fig = plt.figure(figsize=(12,5))
+    fig = Figure(figsize=(12, 5))
     plot.show_segmentation(fig, img, maski, flowi, channels=chans, omni=True)
     plt.tight_layout()
     # ==========================================
@@ -145,7 +146,7 @@ def main(img_obj, modeldir,save_dir):
     plt.savefig(f"{save_dir}/output_plot_visualization.png", dpi=300)
     
     print("All files saved. Check 'output_visual_mask.tif' to see the cells.")
-    plt.show()
+    fig.clear()
     
     return visual_mask;
     
