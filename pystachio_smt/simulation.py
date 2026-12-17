@@ -27,6 +27,7 @@ from functools import reduce
 import matplotlib.animation as animation
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.ndimage import affine_transform
 import sys
 import tifffile
 
@@ -35,6 +36,25 @@ from spots import Spots
 import trajectories
 
 rng = np.random.default_rng()
+
+def add_astigmatism(PSF, voxel_side=50, a=250, d=250):
+    z_slices = (np.arange(len(PSF)) - (len(PSF) - 1) / 2) * voxel_side
+    result = []
+    for z, image in zip(z_slices, PSF):
+        sx = np.hypot(d, z - a) / np.hypot(d, z)
+        sy = np.hypot(d, z + a) / np.hypot(d, z)
+        matrix = np.diag([1 / sy, 1 / sx])
+        image = np.pad(image.astype(float), 10)
+        centre = (np.array(image.shape) - 1) / 2
+        warped = affine_transform(
+            image, matrix, offset=centre - matrix @ centre,
+            order=1, mode="constant", cval=0,
+        )
+        if warped.sum() > 0:
+            warped *= image.sum() / warped.sum()
+        result.append(warped)
+    return np.asarray(result, dtype=np.float32)
+
 
 def add_noise_to_simulated_frame(frame_data,params):
     frame_poisson = rng.poisson(frame_data)
@@ -127,6 +147,8 @@ def simulate_spherical_volume(params):
         params.psf_name = '3d_psf.npy'
     psf = np.load(params.psf_name)
     psf = psf * params.I_single / np.sum(psf)
+    if params.astigmatism:
+        psf = add_astigmatism(psf)
 
     if params.frame_size[0] % 2 == 0:
         print('Warning: for these simulations, need an odd frame size. Adding 1 pixel to x axis')
@@ -190,6 +212,8 @@ def simulate_spherical_surface(params):
         params.psf_name = '3d_psf.npy'
     psf = np.load(params.psf_name)
     psf = psf * params.I_single / np.sum(psf)
+    if params.astigmatism:
+        psf = add_astigmatism(psf)
 
     if params.frame_size[0] % 2 == 0:
         print('Warning: for these simulations, need an odd frame size. Adding 1 pixel to x axis')
