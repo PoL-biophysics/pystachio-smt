@@ -49,10 +49,16 @@ try:
     MODULES_LOADED = True
     
     # =========================================================================
-    # MONKEY PATCH: Fix for ValueError: cannot convert float NaN to integer
+    # MONKEY PATCH: featureless frames in tophat detection
     # =========================================================================
+    # On a blank, constant or fully saturated frame the top-hat image is all
+    # zero, so fwhm() divides 0 by 0 and find_in_frame's int() of the NaN
+    # threshold raises "cannot convert float NaN to integer". Such frames have
+    # no spots: report them and return none, rather than stopping the whole run.
+    # LoG detection never raises this. Only find_in_frame is wrapped; the same
+    # error anywhere else in track_frame would be a real bug and is not hidden.
     from functools import wraps
-    
+
     def patch_find_in_frame(original_func):
         @wraps(original_func)
         def safe_find_in_frame(self, *args, **kwargs):
@@ -62,37 +68,18 @@ try:
                 if "cannot convert float NaN to integer" in str(ve):
                     if not hasattr(self, 'positions'): self.positions = []
                     if not hasattr(self, 'num_spots'): self.num_spots = 0
+                    # Lets callers tell "no detectable background" from "no spots"
+                    self.featureless = True
+                    print(f"WARNING: Frame {getattr(self, 'frame', '?')}: blank, constant or saturated image; "
+                          "tophat detection has no background to threshold from. 0 spots.")
                     return None
                 raise ve
+        safe_find_in_frame._studio_patched = True
         return safe_find_in_frame
 
-    if hasattr(spots, 'Spots') and hasattr(spots.Spots, 'find_in_frame'):
+    if (hasattr(spots, 'Spots') and hasattr(spots.Spots, 'find_in_frame')
+            and not getattr(spots.Spots.find_in_frame, '_studio_patched', False)):
         spots.Spots.find_in_frame = patch_find_in_frame(spots.Spots.find_in_frame)
-        
-    for attr_name in dir(spots):
-        attr = getattr(spots, attr_name)
-        if isinstance(attr, type) and hasattr(attr, 'find_in_frame'):
-            setattr(attr, 'find_in_frame', patch_find_in_frame(getattr(attr, 'find_in_frame')))
-
-    if hasattr(tracking, 'track_frame'):
-        orig_track_frame = tracking.track_frame
-        @wraps(orig_track_frame)
-        def safe_track_frame(*args, **kwargs):
-            try:
-                return orig_track_frame(*args, **kwargs)
-            except ValueError as ve:
-                if "cannot convert float NaN to integer" in str(ve):
-                    if hasattr(spots, 'Spots'):
-                        dummy = spots.Spots()
-                        dummy.positions, dummy.num_spots = [], 0
-                        return dummy
-                    else:
-                        class DummySpots:
-                            def __init__(self):
-                                self.positions, self.num_spots = [], 0
-                        return DummySpots()
-                raise ve
-        tracking.track_frame = safe_track_frame
 
 except ImportError as e:
     print(f"Warning: Custom backend module missing ({e}). Backend disabled.")

@@ -429,7 +429,7 @@ class Spots:
             
             precision_x = (width_x**2 + (a**2)/12)/(N) + (8*math.pi*(width_x**4)*(b**2))/((a**2)*(N**2))
             
-            precision_y = (width_x**2 + (a**2)/12)/(N) + (8*math.pi*(width_x**4)*(b**2))/((a**2)*(N**2))
+            precision_y = (width_y**2 + (a**2)/12)/(N) + (8*math.pi*(width_y**4)*(b**2))/((a**2)*(N**2))
             
             self.precision[i,0] = np.sqrt(precision_x)
             self.precision[i,1] = np.sqrt(precision_y)
