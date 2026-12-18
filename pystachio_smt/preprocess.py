@@ -869,6 +869,13 @@ class BeadRegistrar:
 
         best_entry = max(ncc_scores, key=lambda x: x['ncc'])
         tmats = best_entry['matrix']
+        
+        print("\n[BEAD REGISTRATION] Registration completed successfully.", flush=True)
+        print(f"[BEAD REGISTRATION] Best bead dataset: {best_entry['folder']}", flush=True)
+        print(f"[BEAD REGISTRATION] Best NCC: {best_entry['ncc']:.6f}", flush=True)
+        print(f"[BEAD REGISTRATION] Reference channel: {channel}", flush=True)
+        print(f"[BEAD REGISTRATION] Transformation matrix:\n{tmats}", flush=True)
+        print(f"[BEAD REGISTRATION] Matrix saved to: {os.path.join(save_dir, 'transformation_matrix.npy')}", flush=True)
 
         df_reg = pd.DataFrame([{
             'Best_Folder': best_entry['folder'],

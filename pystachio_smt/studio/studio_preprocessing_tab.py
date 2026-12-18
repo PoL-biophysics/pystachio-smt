@@ -413,7 +413,9 @@ class MplCanvas(FigureCanvasQTAgg):
 def sync_registration_files(src_dir: str, results_dir: str, config_dir: str = None):
     """Copies all registration outputs (CSVs, PNGs, matrices) to results and config directories."""
     import shutil, glob
-    targets = {os.path.abspath(results_dir)}
+    targets = set()
+    if results_dir:
+        targets.add(os.path.abspath(results_dir))
     if config_dir and os.path.exists(config_dir):
         targets.add(os.path.abspath(config_dir))
     
@@ -519,7 +521,8 @@ class PreprocessWorkerThread(QThread):
             if not PREPROCESS_LOADED:
                 raise ImportError("The `preprocess` module could not be loaded. Please check backend files.")
 
-            os.makedirs(self.params.save_dir, exist_ok=True)
+            if self.task_type != "bead":
+                os.makedirs(self.params.save_dir, exist_ok=True)
 
             if self.task_type == "full":
                 self.progress_signal.emit("Running Full Preprocessing Pipeline...")
@@ -542,12 +545,11 @@ class PreprocessWorkerThread(QThread):
                         raise ValueError(f"Invalid transformation matrix shape {getattr(tmat, 'shape', None)}; expected (3, 3).")
 
                     tmat = np.ascontiguousarray(tmat, dtype=np.float64)
-                    np.save(os.path.join(self.params.save_dir, "transformation_matrix.npy"), tmat)
                     if getattr(self.params, 'config_dir', None) and os.path.isdir(self.params.config_dir):
                         cfg_tmat = os.path.join(self.params.config_dir, "transformation_matrix.npy")
                         if os.path.abspath(tmat_file) != os.path.abspath(cfg_tmat):
                             np.save(cfg_tmat, tmat)
-                    print(f"[WORKER THREAD] Applied existing matrix '{tmat_file}' -> '{self.params.save_dir}'.", flush=True)
+                    print(f"[WORKER THREAD] Applied existing matrix '{tmat_file}' -> '{self.params.config_dir}'.", flush=True)
                 else:
                     self.progress_signal.emit("Running Auto Bead Alignment Registration...")
                     registrar = BeadRegistrar()
@@ -567,7 +569,8 @@ class PreprocessWorkerThread(QThread):
                     if tmat is None:
                         raise RuntimeError("Bead registration failed to produce a matrix.")
 
-                    sync_registration_files(bead_dir, self.params.save_dir, getattr(self.params, 'config_dir', None))
+                    sync_registration_files(bead_dir, None, getattr(self.params, 'config_dir', None))
+
 
             elif self.task_type == "video":
                 self.progress_signal.emit("Extracting video channels and creating frame averages...")
@@ -2120,8 +2123,8 @@ class PreprocessingTab(QWidget):
                     params.bead_path, bead_dir, num_pairs=params.manual_pairs, channel=params.use_channel
                 )
                 if tmat is not None:
-                    sync_registration_files(bead_dir, params.save_dir, self.config_dir)
-                    self.log(f"Manual bead registration complete. Files saved in '{bead_dir}' and synced to '{params.save_dir}'.")
+                    sync_registration_files(bead_dir, None, self.config_dir)
+                    self.log(f"Manual bead registration complete. Files saved in '{bead_dir}' and synced to '{self.config_dir}'.")
                     self.load_and_render_results(params.save_dir)
             except Exception as e:
                 self.log(f"Error during manual registration: {e}")

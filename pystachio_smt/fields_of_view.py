@@ -16,7 +16,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 def get_sort_key(s):
     # Extract all numbers in path for natural sorting (e.g., Sample1/field2 -> [1, 2])
     nums = re.findall(r'\d+', s)
-    return [int(n) for n in nums] if nums else [s]
+    return (0, tuple(int(n) for n in nums)) if nums else (1, s.lower())
 
 
 def overlay_fit_contours(ax, fits_mask_path):
