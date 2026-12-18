@@ -267,7 +267,7 @@ default_parameters = {
         { 'description': 'Whether to do astigmatic imaging (True) or reject fitted PSFs that have a ratio of x:y widths >=2 (False)',
           'level': 'basic',
           'class': 'tracking',
-          'default': True },
+          'default': False },
 
     # Postprocessing parameters
     'display_figures':

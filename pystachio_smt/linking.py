@@ -91,6 +91,10 @@ def close_gaps(spots, params):
     A second assignment, this time between segment ends and segment starts.
     Segments are merged through a union-find so a chain of joins collapses to a
     single track.
+
+    Only segments separated by at least one missing frame are considered
+    (frame difference 2 .. max_gap), so max_gap=2 bridges one missing frame
+    and max_gap < 2 disables gap closing.
     """
     spots = _validate(spots, params)
     if "traj_id" not in spots or spots["traj_id"].isna().any():
@@ -119,7 +123,10 @@ def close_gaps(spots, params):
         end_f, ex, ey = ends[i]
         gap = starts[:, 0] - end_f
         dist = np.hypot(starts[:, 1] - ex, starts[:, 2] - ey)
-        ok = (gap >= 1) & (gap <= max_gap) & (dist <= params.gap_close_dist)
+        # gap >= 2: only bridge frames that are actually missing. Segments in
+        # consecutive frames were deliberately left unjoined by link_frames
+        # (distance or intensity gate), so gap closing must not override it.
+        ok = (gap >= 2) & (gap <= max_gap) & (dist <= params.gap_close_dist)
         ok[i] = False
         # Tiny gap term only breaks ties between equidistant candidates.
         cost[i, ok] = dist[ok] + (gap[ok] - 1) * 1e-3
